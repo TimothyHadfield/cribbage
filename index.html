@@ -222,7 +222,7 @@
   #your-hand .tbl-card.playable { cursor: pointer; }
   #your-hand .tbl-card.dim { filter: brightness(.55); }
   /* played cards shrink and fade, so they never look like "can't play this" */
-  #your-hand .tbl-card.played { scale: .84; opacity: .42; filter: grayscale(.7); }
+  #your-hand .tbl-card.played { scale: .84; opacity: .42; filter: grayscale(.7); pointer-events: none; } /* it overlaps the next card and must not take its taps */
   /* during the count your cards are shown above; the hand row would only repeat them */
   .felt[data-phase="show"] .hand-row { display: none; }
   .bd.ph { flex: none; }
