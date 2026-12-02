@@ -72,9 +72,10 @@
   }
 
   /** Everything the computer is entitled to know, and not one card more. */
-  function aiContext(seat) {
-    const pub = E.publicView(state);
-    const priv = E.privateView(state, state.uids[seat]);
+  function aiContext(seat, st) {
+    st = st || state;
+    const pub = E.publicView(st);
+    const priv = E.privateView(st, st.uids[seat]);
     return {
       hand: priv.hand,
       seq: pub.pegSeq,
@@ -88,6 +89,13 @@
       level,
       target: pub.target,
       fiveCard: pub.fiveCard,
+      // also on the table for anyone to see (Hard reads the opponent's "go"s
+      // and played cards from these); `thrown` is the computer's own throw
+      dealer: pub.dealer === seat,
+      thrown: priv.thrown,
+      starter: pub.starter,
+      oppPlayed: seat === 0 ? pub.pegPlayed1 : pub.pegPlayed0,
+      myPlayed: seat === 0 ? pub.pegPlayed0 : pub.pegPlayed1,
     };
   }
 
@@ -97,7 +105,9 @@
     if (state.phase === "discard" && state.dealt[SEAT_CPU].length === 0) {
       return { kind: "discard", make: () => ({
         type: "discard", by: CPU,
-        cards: AI.chooseDiscard(state.hands[SEAT_CPU], state.dealer === SEAT_CPU, level).cards,
+        cards: AI.chooseDiscard(state.hands[SEAT_CPU], state.dealer === SEAT_CPU, level, undefined, {
+          myScore: state.scores[SEAT_CPU], oppScore: state.scores[SEAT_YOU], target: state.target === 61 ? 61 : 121,
+        }).cards,
       })};
     }
     if (state.phase === "cut" && E.other(state.dealer) === SEAT_CPU) {
@@ -221,6 +231,8 @@
     /** Tests: get every published view without a DOM. Returns an unsubscribe. */
     listen(fn) { listeners.push(fn); return () => { listeners = listeners.filter((f) => f !== fn); }; },
     _state: () => state,
+    /** Tests: the computer's view of any state (test/fair.test.js). */
+    _aiContext: (seat, st) => aiContext(seat, st),
 
     /**
      * Rank your own discard options — the same analysis the computer runs on
