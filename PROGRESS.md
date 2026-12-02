@@ -1,7 +1,7 @@
 # Cribbage — progress
 
 ## START HERE
-Last updated 2026-11-28 (fit pass: readable pile/starter/count at every size).
+Last updated 2026-12-01 (stronger-computer pass: measured, nothing better found, page computer unchanged; see [docs/ai-strength.md](docs/ai-strength.md)).
 Read order: this file → [CLAUDE.md](CLAUDE.md) (file map, run/test/deploy) → [README.md](README.md) (design; its "Online play" section describes the OLD own-project setup, now dead; live online uses `_online`, see Status) → [chat.md](chat.md) (session log). Pre-October notes: [docs/archive/PROGRESS-2026-08-10.md](docs/archive/PROGRESS-2026-08-10.md).
 
 Live: https://timothyhadfield.github.io/cribbage/ · Repo: `TimothyHadfield/cribbage` (public) · Card on the Board & Card Games hub: yes.
@@ -20,12 +20,13 @@ Brought up to the 2026-10 wave games (improve-1027): table look, wooden peg boar
 | Resume | Game in progress saved to localStorage (`cribbage.save.v1`); "Resume game" on the menu after a reload. Cleared on quit / game end. |
 | My stats | `_profile` 1.0.1. Games vs computer are **rated** unless Hint or Undo was used ("with help"). Daily game = Hard, same deal for everyone that day. |
 | Computer levels | **2026-10-28:** Hard pegs by a whole-play search (minimax over 24 sampled opponent hands, pegging out = terminal); Medium keeps within 1 pt of the best hand and pegs greedily (no reply look-ahead). Measured 3,000 games/pair: Hard beats Medium **66.7% ±1.7** (+121 Elo), Medium beats Easy 67.7% (+129), Hard beats Easy 81.6% (+259). Before: 53.0 / 76.0 / 80.6. Anchors: Easy 1000, Medium 1129, Hard 1255. Online computer seat is Medium (so it got weaker too). |
+| Strength pass 2026-12-01 | **Hard unchanged on the page** (proved by `test/same-as-baseline.test.js`). An experimental Hard (`js/ai-hard.js` + `js/ai-data.js` from `tools/build-ai-data.js`: role-aware crib, opponent-hand inference, 121×121 board win table) measured **49.9% [48.3, 51.4]** vs the old Hard over 1,500 whole games (late starts 50.5% [49.6, 51.5], 2,000 games); switched off, not loaded. Ceiling check: knowing the opponent's hand is worth +1.31 pegging pts/deal, but only 20%→24% of it is guessable. Arena: `node tools/arena.js new:hard base:hard --pairs 250 --workers 1 [--late] [--json]` (experiment on: `new:hard@disc=1,peg=1`), pool runs with `tools/arena-sum.js`, per-deal points `tools/deal-lab.js`. Frozen baseline `test/baseline/`. Next steps in docs/ai-strength.md §5. |
 | Variants | Settings → Rules: **Short game (61)** and **Five-card** (5 dealt, keep 3, play stops at first 31/go, first non-dealer pegs 3, to 61, 3-card flush). Off by default, remembered, vs computer only (Daily and online always standard). Board shows 61 finish + S(31) lines. `test/variants.test.js`. |
 | Settings | Computer → Speed Normal/Fast (Fast = 0.4× the computer's pauses), remembered. Level, muggins, variants all remembered. |
 | Videos | Rules sheet → Videos: 4 YouTube links (Rulies how-to-play; Huddle Around Games beginners, discard fundamentals, 15 tips), all oEmbed 200 with matching titles 2026-10-28. |
 | Layout | No page scroll, no overflow, 0 console errors at 393×659 and 320×568 (WebKit), 659×393 landscape, 1280×800 and 1440×900 (Chrome). 2026-10-27. |
 | Fit pass 2026-11-27 | Done 2026-11-28 (c75a769). `node test/fit-ui.mjs <url> [shotDir]`: 7 real engine states (6-card discard, 7-card pile, 29-hand show, game over, 19-letter names) × 393×659, 320×568, 659×393 (WebKit), 1280×800, 1440×900, 1280×720 (Chrome). Checks: no page scroll, card ranks >= 12 px (hand, pile, starter, counted) / >= 10 (computer's), numbers >= 12, overlap strips show the rank, taps >= 36, blocks don't overlap, board >= 46/120 px. 188 FAIL on old main → 0. Round 2 (720597a): upright phones grow the cards with height and spread spare felt evenly; fit-ui adds an empty-band check (≤ 40 px at 393×659 and 390×844, ≤ 50 at 430×932) — 17 FAIL on old main → 0. |
-| Tests | score 81, engine 95, ai 71 (~2 min now; hard>medium bar 58% over 400 games), muggins 24, local 24, variants 451 assertions; exhaustive 43/43; `node --test test/online.test.mjs` 6 (failed before `crib-online.js`). `node test/ui.online.mjs <url> [dir]`: two headless phones, real Firestore, whole game with the friend reloading mid-game (10-27: passed, 1.9 min, 121–94, no errors). |
+| Tests | score 81, engine 95, ai 71 (~2 min now; hard>medium bar 58% over 400 games), muggins 24, local 24, variants 451 assertions; fair (hidden cards shuffled → same view and choice, ~300 positions; failed with a planted peek), same-as-baseline (~1,060 decisions identical to the frozen Hard; failed with the experiment on); exhaustive 43/43; `node --test test/online.test.mjs` 6 (failed before `crib-online.js`). `node test/ui.online.mjs <url> [dir]`: two headless phones, real Firestore, whole game with the friend reloading mid-game (10-27: passed, 1.9 min, 121–94, no errors). |
 | Online | **On (2026-10-27).** "Play a friend online" on the menu → name, Make a room / Join by 5-letter code. Shared kit `_online` v2 copied as `js/game-online.js` (byte-identical; `js/online.js` was taken by the old code). Rules adapter `js/crib-online.js`, transport `js/net.js` (lazy-loads the kit, Firestore `th-board-games`). Friend rooms only, no matchmaking. Empty seat at start = computer (Medium). Old own-project files (`js/online.js`, `js/firebase-config.js`, `firestore.rules`, `firebase.json`, `test/rules.test.js`) left in the repo, not loaded. |
 
 ## Online cost (2026-10-27, measured with the kit cost harness, v2 batching)
@@ -53,6 +54,7 @@ Brought up to the 2026-10 wave games (improve-1027): table look, wooden peg boar
 - No test account (no logins).
 - Known small issue: the log can say "Name: go" for a player with no cards left.
 - **Hard vs Medium can't reach 65% by strengthening Hard alone** (2026-10-28, measured): pegging search, pegging-aware discards and more samples moved it only 53 → 55.5% vs the old Medium. The ladder came from also making Medium greedy at pegging. Pegging-aware discard gave +0.0 pts/hand — don't retry.
+- **2026-12-01 strength pass, don't retry blind:** more pegging samples (24→120), opponent-hand inference from throws/"go"s/plays, softened opponent replies, role-aware crib tables and the board win table all measured within ±0.1 pt/deal and ±1.5% of the old Hard. Only the board table in endgames showed a hint (+1.1% vs the same brain without it, late starts). Arena runs over ~10 min die on this laptop: use `--workers 1 --pairs 250` chunks + `tools/arena-sum.js`.
 - `tools/measure-levels.js 3000` now takes ~15 min (Hard's search). Saves from before 10-28 have no `target` → treated as 121.
 
 ## Decisions
@@ -71,6 +73,8 @@ Brought up to the 2026-10 wave games (improve-1027): table look, wooden peg boar
 - Peg hop animation judged from code + still frames only.
 - Resume across an actual iOS tab eviction (tested by page reload).
 - Fit pass: the online waiting room (room code shown) and an online game with two 20-letter names were not opened (no room made; the game screen was checked with 19-letter names locally). Sideways and 320 px count breakdown still scrolls inside itself for 13+ lines.
+
+- Strength pass: the experimental Hard's board table was built from self-play deal statistics (not a full game-theoretic solve); its calibration against real outcomes was not checked. Arena numbers are vs the old Hard only, not vs people.
 
 ## Rejected / parked
 - ~~Online rooms via `_online` + th-board-games~~ — un-parked and built 2026-10-27 (Tim's go).
