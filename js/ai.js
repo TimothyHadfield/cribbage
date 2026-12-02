@@ -28,11 +28,12 @@
   const req = typeof require === "function";
   const api = factory(
     req ? require("./score.js") : root.Score,
-    req ? require("./crib-ev.js") : root.CribEV
+    req ? require("./crib-ev.js") : root.CribEV,
+    req ? require("./ai-hard.js") : root.AIHard
   );
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   if (typeof root !== "undefined") root.AI = api;
-})(typeof self !== "undefined" ? self : this, function (S, CribEV) {
+})(typeof self !== "undefined" ? self : this, function (S, CribEV, Hard) {
   "use strict";
 
   const LEVELS = ["easy", "medium", "hard"];
@@ -49,8 +50,23 @@
    * @returns {{cards:number[], analysis:Array}} the throw, plus every option
    *          ranked — the UI's discard hint uses the same analysis.
    */
-  function chooseDiscard(hand6, isDealer, level, rng) {
+  function chooseDiscard(hand6, isDealer, level, rng, pos) {
     rng = rng || Math.random;
+    if (level === "hard" && Hard && Hard.ready && Hard.OPT.disc && hand6.length === 6) {
+      // 2026-12 Hard (js/ai-hard.js): crib worked out from how a sound opponent
+      // throws, and — given the scores — the throw with the best chance of
+      // winning the GAME, not just the most points.
+      const opts = Hard.analyse(hand6, isDealer, pos && pos.myScore != null ? pos : null);
+      if (opts) {
+        const key = opts[0].win != null ? "win" : "value";
+        const tie = key === "win" ? Hard.OPT.tie : 0.05;
+        let top = -1e9;
+        for (const o of opts) if (o[key] > top) top = o[key];
+        const near = opts.filter((o) => o[key] >= top - tie);
+        const pick = near[Math.floor(rng() * near.length)];
+        return { cards: pick.throw, analysis: opts.sort((a, b) => b.value - a.value) };
+      }
+    }
     const options = analyseDiscards(hand6, isDealer, level);
 
     if (level === "easy") {
@@ -153,7 +169,10 @@
     for (const card of legal) {
       if (ctx.myScore + S.scorePegPlay(ctx.seq.concat([card])).points >= (ctx.target || TARGET)) return { card, why: "this wins the game" };
     }
-    if (level === "hard") return searchPlay(ctx, legal, count, unseen, rng);
+    if (level === "hard") {
+      const r = Hard && Hard.ready && Hard.OPT.peg ? Hard.play(ctx, legal, rng) : null;
+      return r || searchPlay(ctx, legal, count, unseen, rng);
+    }
 
     let best = null;
     for (const card of legal) {
@@ -214,6 +233,7 @@
   function solve(g, h, seq, count, turn) {
     const mine = h[turn];
     let best = turn === 0 ? -1e9 : 1e9, seenRanks = 0;
+    const soft = turn === 1 && g.soft > 0 ? [] : null;
     for (let i = 0; i < mine.length; i++) {
       const c = mine[i];
       if (count + VL[c] > 31) continue;
@@ -232,7 +252,14 @@
         g.pts[turn] -= gain;
       }
       seq.pop();
+      if (soft) soft.push(v);
       if (turn === 0 ? v > best : v < best) best = v;
+    }
+    if (soft && soft.length > 1) {
+      // the opponent can't see my cards, so it won't always find its best reply
+      let wt = 0, s = 0;
+      for (const v of soft) { const w = Math.exp((best - v) / g.soft); wt += w; s += w * v; }
+      return s / wt;
     }
     return best;
   }
@@ -266,7 +293,8 @@
     const total = legal.map(() => 0);
     const gains = legal.map((c) => pegPts(seqR.concat([RK[c]]), seqR.length + 1, count + VL[c]));
     const k = Math.min(ctx.oppCards, unseen.length);
-    for (let s = 0; s < SAMPLES; s++) {
+    const NS = (Hard && Hard.OPT.samples) || SAMPLES;
+    for (let s = 0; s < NS; s++) {
       const u = unseen.slice(), opp = [];
       for (let i = 0; i < k; i++) {
         const j = i + Math.floor(rng() * (u.length - i));
@@ -276,12 +304,12 @@
       legal.forEach((card, idx) => {
         const gain = gains[idx];
         if (gain >= need[0]) { total[idx] += WIN; return; }
-        const g = { pts: [gain, 0], need, fiveCard: !!ctx.fiveCard };
+        const g = { pts: [gain, 0], need, fiveCard: !!ctx.fiveCard, soft: (Hard && Hard.OPT.soft) || 0 };
         const seq = seqR.concat([RK[card]]);
         total[idx] += gain + advance(g, [ctx.hand.filter((c) => c !== card), opp], seq, count + VL[card], 0);
       });
     }
-    const avg = total.map((t) => t / SAMPLES);
+    const avg = total.map((t) => t / NS);
     const top = Math.max(...avg);
     const near = legal.filter((c, i) => avg[i] >= top - 0.05);
     const card = near[Math.floor(rng() * near.length)];
