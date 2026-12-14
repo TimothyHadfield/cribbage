@@ -71,7 +71,7 @@ function avatarSVG(id, size) {
 }
 
 // ---------- state ----------
-let cfg = { game: 'game', levels: [], achievements: [], modes: {}, daily: null, toast: true, now: () => new Date() };
+let cfg = { game: 'game', levels: [], achievements: [], modes: {}, daily: null, toast: true, elo: true, log: {}, now: () => new Date() };
 let me = { name: '', avatar: 'fox' };
 let st = null;   // this game's stats
 let subs = [];
@@ -170,7 +170,8 @@ function recordResult(o) {
   else if (r === 'l' || r === 'd') st.streak = 0;
   const bm = st.byMode[mode] || (st.byMode[mode] = blankRec()); bm.g++; if (r !== 'p') bm[r]++;
   let elo = null;
-  if (lv && r !== 'p') {
+  if (lv && r !== 'p' && !cfg.elo) { const bl = st.byLevel[lv.id] || (st.byLevel[lv.id] = blankRec()); bl.g++; bl[r]++; }
+  if (lv && r !== 'p' && cfg.elo) {
     const before = st.elo.rating, s = r === 'w' ? 1 : r === 'd' ? 0.5 : 0;
     st.elo.rating = eloStep(before, lv.rating, s, st.elo.games);
     st.elo.games++;
@@ -207,6 +208,7 @@ function recordResult(o) {
 //   i id · s start, e end (seconds) · u time played (s) · r w/l/d/p(no winner of mine)/a(aborted) · c 1 = challenge
 //   m mode · l level · n players · f my place in the turn order (1 = I started) · o opponents' levels when mixed
 //   v variant · sc my score · os the others' scores · k rounds/turns · sd seed · h help used · y 1 = daily
+//   b 1 = a regular game left, which this game counts as a loss
 //   x game-specific numbers / words · z 1 = from the old list of recent games (day only, no details)
 const MAX_LOG = 3000;            // per game (~170 bytes each); then the oldest regular games become totals only
 const MIN_QUIT = 30;             // a regular game left within 30 s of play is not worth a record
@@ -232,7 +234,7 @@ function cleanGame(o) {
   if (Array.isArray(o.o) && o.o.length) out.o = o.o.slice(0, 12).map(q => clip(q, 20) || '?');
   if (small(o.sc) != null) out.sc = small(o.sc);
   if (Array.isArray(o.os) && o.os.length) out.os = o.os.slice(0, 12).map(small).filter(q => q != null);
-  put('sd', clip(o.sd, 24)); put('h', clip(o.h, 40)); put('y', o.y ? 1 : null); put('z', o.z ? 1 : null);
+  put('sd', clip(o.sd, 24)); put('h', clip(o.h, 40)); put('y', o.y ? 1 : null); put('z', o.z ? 1 : null); put('b', o.b ? 1 : null);
   if (isObj(o.x)) {
     const x = {}; let any = false;
     Object.keys(o.x).slice(0, 16).forEach(k => {
@@ -349,7 +351,7 @@ function abandon(slot, any) {
   if (cur && live[slot] && live[slot].id !== cur.i) { delete live[slot]; if (!any) cur = null; }
   if (!cur) { refreshChallenge(); return null; }
   if (cur.c) recordResult({ mode: cur.m, level: cur.l, won: false, daily: !!cur.y, quiet: true, log: { slot, abort: true } });
-  else { const q = takeOpen(slot); if (cnt(q.u) >= MIN_QUIT) addGame(Object.assign(q, { e: secs(), r: 'a', y: 0 })); emit('log'); }
+  else { const q = takeOpen(slot); if (cnt(q.u) >= MIN_QUIT) addGame(Object.assign(q, { e: secs(), r: 'a' })); emit('log'); }
   sticky[slot] = false; refreshChallenge();
   return cur;
 }
@@ -357,7 +359,7 @@ function abandon(slot, any) {
 function cancel(slot) {
   slot = slot || 'g';
   const q = takeOpen(slot); sticky[slot] = false;
-  if (q && cnt(q.u) >= MIN_QUIT) addGame(Object.assign(q, { e: secs(), r: 'a', c: 0, y: 0 }));
+  if (q && cnt(q.u) >= MIN_QUIT) addGame(Object.assign(q, { e: secs(), r: 'a', c: 0 }));
   refreshChallenge(); return q;
 }
 function takeOpen(slot) {
@@ -386,6 +388,7 @@ function logFinish(o) {
   q = Object.assign({ i: newId(), m: help ? 'computer' : o.mode || 'computer', l: o.level }, q || {}, { e, r });
   if (q.l == null && o.level != null) q.l = o.level;
   if (o.daily) q.y = 1;
+  if (g.abort && !q.c && o.won === false) q.b = 1;   // the game's own rule: leaving it (a Daily, a rated game) is a loss
   if (old) q.z = 1;
   const hs = [q.h, help && !q.h ? 'help' : null, g.help].filter(Boolean); if (hs.length) q.h = [...new Set(hs.join(',').split(','))].join(',');
   q.sc = g.score != null ? g.score : o.score;
@@ -459,7 +462,7 @@ function logInit() {
 }
 
 // ---- reading the log (pure) ----
-const left = q => q.r === 'a' && !q.c && !q.y;   // a regular game left early: noted, never a loss (a Daily left is a loss, as always)
+const left = q => q.r === 'a' && !q.c && !q.b;   // a regular game left early: noted, never a loss (unless the game itself says so: b)
 const counts = q => q.r !== 'p' && !left(q);   // what a win rate is made of
 const oppLevel = q => q.l || (q.o && q.o.length ? (q.o.every(v => v === q.o[0]) ? q.o[0] : 'mixed') : null);
 /** The value of one thing you can sort by (players, seat, level, mode, variant, or a word the game records). */
@@ -656,7 +659,7 @@ function levelsHTML() {
   const D = showDraws();
   const rows = cfg.levels.map(l => {
     const r = st.byLevel[l.id] || blankRec(), p = pct(r.w, r.d, r.g);
-    return `<tr><td><b>${esc(l.name)}</b><small>${Math.round(l.rating)}</small></td><td>${r.w}</td>${D ? `<td>${r.d}</td>` : ''}<td>${r.l}</td><td style="color:${scale(p)}">${p == null ? '–' : p + '%'}</td></tr>`;
+    return `<tr><td><b>${esc(l.name)}</b>${cfg.elo ? `<small>${Math.round(l.rating)}</small>` : ''}</td><td>${r.w}</td>${D ? `<td>${r.d}</td>` : ''}<td>${r.l}</td><td style="color:${scale(p)}">${p == null ? '–' : p + '%'}</td></tr>`;
   }).join('');
   const other = Object.keys(st.byMode).filter(m => !(cfg.modes[m] && cfg.modes[m].hide) && m !== 'computer').map(m => {
     const r = st.byMode[m];
@@ -787,7 +790,7 @@ function gamesHTML(list) {
     const bits = [q.l || q.o ? dimName('level', oppLevel(q)) : q.m && q.m !== 'computer' ? dimName('mode', q.m) : '', q.n > 2 ? `${q.n} players` : ''].filter(Boolean).join(' · ');
     const more = [q.f ? dimName('seat', String(q.f)) : '', q.m ? dimName('mode', q.m) : '', q.v || '', q.o && oppLevel(q) === 'mixed' ? `vs ${q.o.map(v => dimName('level', v)).join(', ')}` : '', q.k ? `${cfg.log.roundsName || 'Rounds'}: ${fmt(q.k, 0)}` : '', q.u ? durOf(q.u) : '', q.y ? 'Daily game' : '', q.h ? `Used ${q.h.split(',').join(', ')}` : '']
       .concat(Object.keys(q.x || {}).map(k => { const d = xdef(k); return d ? `${d.name}: ${typeof q.x[k] === 'string' ? dimName(k, q.x[k]) : d.pct ? Math.round(q.x[k] * 100) + '%' : fmt(q.x[k], d.dp)}` : ''; })).filter(Boolean);
-    return `<details class="pf-g"><summary><i class="r-${q.r === 'a' ? (q.c ? 'l' : 'p') : q.r}">${WORD[q.r]}</i><span>${esc(bits)}${q.c ? ' <em class="pf-mark">Challenge</em>' : ''}</span><b>${esc(scoreText(q))}</b><small>${dateOf(q.e)}</small></summary><p>${more.length ? more.map(esc).join(' · ') : 'No details: played before games were logged.'}</p></details>`;
+    return `<details class="pf-g"><summary><i class="r-${q.r === 'a' ? (left(q) ? 'p' : 'l') : q.r}">${WORD[q.r]}</i><span>${esc(bits)}${q.c ? ' <em class="pf-mark">Challenge</em>' : ''}</span><b>${esc(scoreText(q))}</b><small>${dateOf(q.e)}</small></summary><p>${more.length ? more.map(esc).join(' · ') : 'No details: played before games were logged.'}</p></details>`;
   }).join('') + '</div>' + (all.length > show.length ? `<button type="button" class="pf-btn pf-more" data-pf="more">Show all ${all.length}</button>` : '');
 }
 // ---- the chart: one line for the rate so far, one for the last 10 ----
@@ -864,12 +867,12 @@ function editHTML() {
 }
 function panelHTML() {
   const shown = st.wins + st.losses + st.draws;
-  const tabs = [['stats', 'Stats'], ['levels', 'Levels'], ['awards', 'Awards']].concat(cfg.daily ? [['daily', 'Daily']] : []);
+  const tabs = [['stats', 'Stats'], ['levels', 'Levels']].concat(cfg.achievements.length ? [['awards', 'Awards']] : []).concat(cfg.daily ? [['daily', 'Daily']] : []);
   if (!tabs.some(t => t[0] === tab)) tab = 'stats';
   return `<div class="pf-panel ${editing ? 'is-edit' : ''}" data-show="${tab}" role="dialog" aria-modal="true" aria-label="My stats">
     <div class="pf-head">
       <button type="button" class="pf-me" data-pf="edit" aria-label="Change name and picture">${avatarSVG(me.avatar, 46)}<span class="pf-who"><b>${esc(me.name || 'You')}</b><small>${editing ? 'Editing' : 'Change'}</small></span></button>
-      <div class="pf-elo"><small>Elo</small><b>${st.elo.rating}</b><small>best ${st.elo.peak}</small></div>
+      ${cfg.elo ? `<div class="pf-elo"><small>Elo</small><b>${st.elo.rating}</b><small>best ${st.elo.peak}</small></div>` : ''}
       <button type="button" class="pf-x" data-pf="close" aria-label="Close">${icons.close}</button>
     </div>
     ${editing ? editHTML() : `
@@ -878,7 +881,7 @@ function panelHTML() {
     <div class="pf-body" data-show="${tab}">
       <section class="pf-sec pf-st" data-sec="stats">${statsHTML()}</section>
       <section class="pf-sec" data-sec="levels">${levelsHTML()}</section>
-      <section class="pf-sec" data-sec="awards">${awardsHTML()}</section>
+      ${cfg.achievements.length ? `<section class="pf-sec" data-sec="awards">${awardsHTML()}</section>` : ''}
       ${cfg.daily ? `<section class="pf-sec" data-sec="daily">${dailyHTML()}</section>` : ''}
     </div>`}
   </div>`;
@@ -980,6 +983,7 @@ function init(o) {
     daily: o.daily ? (isObj(o.daily) ? o.daily : {}) : null,
     draws: o.draws === true || o.draws === false ? o.draws : 'auto',
     toast: o.toast !== false,
+    elo: o.elo !== false,   // false: no rating (a table of several computers has no single rating)
     onUnlock: o.onUnlock,
     log: isObj(o.log) ? o.log : {},
     now: typeof o.now === 'function' ? o.now : () => new Date(),

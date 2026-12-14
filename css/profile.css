@@ -233,7 +233,7 @@
   .pf-tabs { display: flex; padding: 0 16px 10px; }
   .pf-tabs button { flex: none; min-width: 120px; }
   .pf-tabs [data-tab="awards"], .pf-tabs [data-tab="daily"] { display: none; }
-  .pf-tabs [data-tab="levels"]::after { content: " & awards"; }
+  .pf-tabs [data-tab="levels"]:has(+ [data-tab="awards"])::after { content: " & awards"; }
   .pf-panel:not([data-show="stats"]) .pf-tabs [data-tab="levels"] { background: rgba(110, 168, 254, .14); border-color: var(--pf-acc); color: var(--pf-text); }
   .pf-body[data-show="stats"] { display: block; }
   .pf-body[data-show="stats"] .pf-sec:not([data-sec="stats"]), .pf-body:not([data-show="stats"]) [data-sec="stats"] { display: none; }
