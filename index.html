@@ -9,7 +9,7 @@
 <link rel="icon" href="icon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="apple-touch-icon.png">
 <link rel="stylesheet" href="css/table.css?v=20261027f">
-<link rel="stylesheet" href="css/profile.css?v=20261027g">
+<link rel="stylesheet" href="css/profile.css?v=20261214a">
 <style>
   /* Palette lifted from the Board & Card Games hub so this reads as a sibling
      of the other projects rather than a stray page. */
@@ -94,6 +94,7 @@
   .seg button[aria-pressed="true"] { background: rgba(110,168,254,.14); border-color: var(--accent); color: var(--accent); }
   .seg .lvl-note { display: block; font-weight: 400; font-size: 11.5px; color: var(--muted); margin-top: 2px; }
   .seg button[aria-pressed="true"] .lvl-note { color: #9dc3ff; }
+  .menu-chal { margin-top: 8px; }
   .menu-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 14px; }
   .menu-actions .btn.primary { grid-column: 1 / -1; padding: 13px; font-size: 17px; }
   .menu-actions .btn.resume { grid-column: 1 / -1; border-color: var(--accent); color: var(--accent); }
@@ -440,6 +441,7 @@
       <button data-level="medium" aria-pressed="false">Medium<span class="lvl-note">counts every cut</span></button>
       <button data-level="hard" aria-pressed="true">Hard<span class="lvl-note">weighs the crib too</span></button>
     </div>
+    <div class="menu-chal" data-pf-challenge></div>
     <div class="menu-actions">
       <button class="btn resume" id="btn-resume" hidden>Resume game</button>
       <button class="btn primary" id="btn-vs-cpu">Deal</button>
@@ -461,7 +463,7 @@
     <button class="icon-btn" id="btn-quit" aria-label="Back to the menu" title="Menu">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 5l-7 7 7 7"/></svg>
     </button>
-    <div class="title"><h2 id="game-title">Cribbage</h2><div class="who" id="game-sub"></div></div>
+    <div class="title"><h2 id="game-title">Cribbage</h2><div class="who"><span data-pf-mark></span> <span id="game-sub"></span></div></div>
     <button class="icon-btn" id="btn-undo" aria-label="Undo" title="Undo" disabled>
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 14L4 9l5-5"/><path d="M4 9h10a6 6 0 010 12h-3"/></svg>
     </button>
@@ -573,7 +575,7 @@
 <!-- Load order matters: each file uses the one above it. All plain scripts, no build step. -->
 <script src="js/fx.js?v=20261027f"></script>
 <script src="js/table.js?v=20261027f"></script>
-<script src="js/profile.js?v=20261027g"></script>
+<script src="js/profile.js?v=20261214a"></script>
 <script src="js/score.js?v=20261028a"></script>
 <script src="js/crib-ev.js?v=20261027f"></script>
 <script src="js/engine.js?v=20261028a"></script>
@@ -582,9 +584,9 @@
 <script src="js/crib-online.js?v=20261027n"></script>
 <script src="js/net.js?v=20261027p"></script>
 <script src="js/board.js?v=20261028a"></script>
-<script src="js/profile-crib.js?v=20261028a"></script>
+<script src="js/profile-crib.js?v=20261214a"></script>
 <script src="js/ui.js?v=20261128a"></script>
-<script src="js/app.js?v=20261128a"></script>
+<script src="js/app.js?v=20261214a"></script>
 
 </body>
 </html>

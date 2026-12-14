@@ -74,7 +74,8 @@
   if (Profile) {
     Profile.init({
       game: "cribbage", levels: CP.LEVELS, achievements: CP.ACHIEVEMENTS,
-      modes: { help: { name: "Computer, with help" }, friends: { hide: true }, online: { hide: true } },
+      modes: { help: { name: "Computer, with help" }, friends: { hide: true }, online: { name: "Online" } },
+      log: CP.LOG,
       daily: { title: "Daily game", onPlay: () => startDaily() },
       onChange: () => paintMe(),
     });
@@ -90,6 +91,8 @@
     $("menu-sub").textContent = v.fiveCard ? "Five-card cribbage to 61 against the computer."
       : v.target === 61 ? "Play to 61 against the computer." : "Play to 121 against the computer.";
   }
+  // a challenge game whose save is gone was given up; one that can be resumed stays open
+  if (Profile) Profile.settle(!!readSave());
   paintMe();
   $("btn-stats").addEventListener("click", () => Profile && Profile.openPanel());
   $("btn-stats-menu").addEventListener("click", () => Profile && Profile.openPanel());
@@ -108,6 +111,7 @@
   }
 
   function enterGame(opts) {
+    const mark = document.querySelector("[data-pf-mark]"); if (mark) { mark.dataset.pfMark = "g"; if (Profile) Profile.refreshChallenge(); }
     selected = []; hint = null; prev = null; current = null; claimVal = 0;
     gameTitle.textContent = opts.daily ? "Daily game" : "You vs the computer";
     gameSub.textContent = (opts.level[0].toUpperCase() + opts.level.slice(1)) + " computer" +
@@ -116,11 +120,20 @@
     showScreen("game");
   }
 
+  /** Tells the game log this game is on (also after a reload: the same key carries on). */
+  function logBegin() {
+    if (!Profile || !lastOpts) return;
+    Profile.begin({ key: game.key || "c0", mode: "computer", level: lastOpts.level, players: 2, variant: CP.variantName(lastOpts), daily: game.daily, seed: lastOpts.seed });
+  }
+  const challenge = () => !!Profile && Profile.isChallenge(online() ? "online" : "g");
+  /** A saved challenge game would be lost: ask first. */
+  const giveUpSaved = () => (Profile ? Profile.confirmQuit("g", { title: "Give up your challenge game?", ok: "Give up" }) : Promise.resolve(true));
   function newGame(opts) {
     lastOpts = opts;
     gameSeq++;
-    game = { id: gameSeq, daily: !!opts.daily, day: opts.day || null, hinted: false, recorded: false,
-             muggins: !!opts.muggins, bestHand: 0, reviews: [], seen: {} };
+    game = { id: gameSeq, key: "c" + Date.now().toString(36), daily: !!opts.daily, day: opts.day || null, hinted: false, recorded: false,
+             muggins: !!opts.muggins, bestHand: 0, reviews: [], seen: {}, pegged: 0, firstDealer: null };
+    logBegin();
     enterGame(opts);
     root.Local.start(opts);
   }
@@ -141,17 +154,19 @@
     if (!s) { lsDel(SAVE_KEY); paintMe(); return; }
     lastOpts = s.lastOpts;
     gameSeq++;
-    game = Object.assign({}, s.game, { id: gameSeq });
+    game = Object.assign({ pegged: 0, firstDealer: null }, s.game, { id: gameSeq });
+    logBegin();
     enterGame(lastOpts);
     if (!root.Local.resume(s.local).ok) { lsDel(SAVE_KEY); leaveGame(); }
   }
   $("btn-resume").addEventListener("click", resumeGame);
 
-  $("btn-vs-cpu").addEventListener("click", () => newGame(Object.assign({ level, muggins, yourName: "You", cpuName: "Computer" }, variantOpts())));
+  $("btn-vs-cpu").addEventListener("click", async () => (await giveUpSaved()) && newGame(Object.assign({ level, muggins, yourName: "You", cpuName: "Computer" }, variantOpts())));
 
-  function startDaily() {
+  async function startDaily() {
     if (!Profile) return;
     if (Profile.daily.played()) { Profile.openPanel({ tab: "daily" }); return; }
+    if (!(await giveUpSaved())) return;
     if (Profile.isOpen && Profile.isOpen()) Profile.closePanel();
     const day = Profile.daily.date();
     newGame({ level: "hard", muggins, yourName: "You", cpuName: "Computer", daily: true, day, seed: Profile.daily.seed(day, "deal") });
@@ -230,10 +245,14 @@
     if (!r.ok) netMsg = r.message || "That didn't work. Try again.";
     if ($("sheet-back") && !online()) openSheet("Play a friend online", buildOnline);
   }
-  $("btn-online").addEventListener("click", () => { netMsg = ""; openSheet("Play a friend online", buildOnline); });
+  $("btn-online").addEventListener("click", async () => {
+    if (!(await giveUpSaved())) return;
+    if (Profile && Profile.openGame() && Profile.openGame().c) { Profile.abandon(); lsDel(SAVE_KEY); paintMe(); }
+    netMsg = ""; openSheet("Play a friend online", buildOnline); });
   document.addEventListener("net:room", (e) => {
     const s = e.detail;
     if (["closed", "left", "none"].includes(s.status)) {
+      if (Profile && s.status === "closed") Profile.cancel("online");   // the host closed it: not your loss
       if (online()) { netToast(s.status === "closed" ? "The room was closed." : "You left the room."); leaveGame(); }
       return;
     }
@@ -245,12 +264,15 @@
   function enterOnline(s) {
     closeSheet();
     lsDel(SAVE_KEY);
+    if (Profile) Profile.abandon();
     root.Local.stop();
     gameSeq++;
     lastOpts = null;
-    game = { id: gameSeq, daily: false, day: null, hinted: false, recorded: false, muggins: false, bestHand: 0, reviews: [], seen: {} };
+    game = { id: gameSeq, daily: false, day: null, hinted: false, recorded: false, muggins: false, bestHand: 0, reviews: [], seen: {}, pegged: 0, firstDealer: null };
     selected = []; hint = null; prev = null; current = null; claimVal = 0;
     const opp = s.seats[1 - s.mySeat] || {};
+    if (Profile && s.status === "playing") Profile.begin({ slot: "online", key: s.code, mode: "online", players: 2, variant: "To 121" });
+    const mark = document.querySelector("[data-pf-mark]"); if (mark) { mark.dataset.pfMark = "online"; if (Profile) Profile.refreshChallenge(); }
     gameTitle.textContent = "Online · room " + s.code;
     gameSub.textContent = "You vs " + (opp.kind === "computer" ? "the computer" : opp.name || "your friend");
     gameSub.title = "";
@@ -414,15 +436,17 @@
 
   $("btn-quit").addEventListener("click", async () => {
     const live = current && current.pub.winner === null;
+    if (live && challenge()) { if (!(await Profile.confirmQuit(online() ? "online" : "g"))) return; leaveGame(); return; }
     if (live && online() && !(await appConfirm("Leave the room? A computer takes your seat.", "Leave"))) return;
     if (live && game && game.daily) {
       if (!(await appConfirm("Leave the Daily game? It counts as a loss.", "Leave"))) return;
-      if (Profile && !game.recorded) { game.recorded = true; Profile.recordResult({ mode: "computer", level: "hard", won: false, daily: true, date: game.day }); }
+      if (Profile && !game.recorded) { game.recorded = true; Profile.recordResult({ mode: "computer", level: "hard", won: false, daily: true, date: game.day, log: { abort: true } }); }
     }
     leaveGame();
   });
 
   function leaveGame() {
+    if (Profile) Profile.abandon(online() ? "online" : "g");   // nothing open any more = nothing happens
     if (online() || (root.Net && root.Net.active)) root.Net.leave();
     root.Local.stop();
     lsDel(SAVE_KEY);
@@ -434,8 +458,8 @@
   }
 
   undoBtn.addEventListener("click", () => {
-    if (!current || !current.canUndo) return;
-    if (root.Local.undo().ok) { selected = []; fx("whoosh", { vol: 0.6 }); }
+    if (!current || !current.canUndo || challenge()) return;
+    if (root.Local.undo().ok) { if (Profile) Profile.used("undo"); selected = []; fx("whoosh", { vol: 0.6 }); }
   });
 
   // ============================================================== rendering
@@ -445,6 +469,13 @@
     current = e.detail;
     // a new game's first view must not animate from the last game's
     if (prev && (prev.pub.handNumber > current.pub.handNumber)) prev = null;
+    // points from the play (and his heels), for the log: here, not in render() (it redraws the same move);
+    // signed, so an Undo takes them back
+    const a = prev && prev.pub, b = current.pub;
+    if (game && a && a.handNumber === b.handNumber && (a.phase === "pegging" || a.phase === "cut")) {
+      const shown = a.showWho == null && b.showWho === current.seat ? b.showPoints || 0 : 0;   // the first count lands in the same step as the last card
+      game.pegged = (game.pegged || 0) + Math.max(b.scores[current.seat] - a.scores[current.seat] - shown, shown ? 0 : -121);
+    }
     render();
     saveGame();
   });
@@ -457,7 +488,8 @@
     const newHand = !p || p.handNumber !== pub.handNumber;
     const scored = !!p && (pub.scores[0] !== p.scores[0] || pub.scores[1] !== p.scores[1]);
 
-    undoBtn.disabled = !current.canUndo;
+    undoBtn.disabled = !current.canUndo || challenge();
+    if (game && game.firstDealer == null && pub.handNumber === 1) game.firstDealer = pub.dealer;
     $("felt").dataset.phase = pub.phase;
 
     // ---- scores + the peg board ----
@@ -672,9 +704,10 @@
             if (r && r.ok) { selected = []; hint = null; }
           },
           selected.length !== 2));
-        actionsBox.appendChild(UI.button("What should I throw?", "ghost small", () => {
+        if (!challenge()) actionsBox.appendChild(UI.button("What should I throw?", "ghost small", () => {
           hint = AI.analyseDiscards(priv.hand, pub.dealer === seat, "hard").sort((a, b) => b.value - a.value)[0];
           if (game) game.hinted = true;
+          if (Profile) Profile.used("hint", online() ? "online" : "g");
           render();
         }));
       } else {
@@ -814,7 +847,8 @@
 
   /** Keep every count for the review tab (and the "big hand" award). */
   function trackReviews(pub, seat) {
-    if (!game || pub.phase !== "show" || pub.showPending || pub.starter == null) return;
+    // "gameover" too: the count that won the game belongs in the list
+    if (!game || !(pub.phase === "show" || (pub.phase === "gameover" && pub.showWho != null)) || pub.showPending || pub.starter == null) return;
     const key = pub.handNumber + "-" + pub.showStep;
     if (game.seen[key]) return;
     game.seen[key] = true;
@@ -837,10 +871,13 @@
         } catch (e) { /* ignore */ }
       }, 450);
     }
-    if (!Profile || online()) return;   // My stats rates games vs the computer only
+    if (!Profile) return;
+    const log = CP.details({ pub, seat, reviews: game.reviews, pegged: game.pegged, firstDealer: game.firstDealer });
+    if (online()) { Profile.recordResult({ mode: "online", level: null, won, score: log.score, log: Object.assign(log, { slot: "online" }) }); paintMe(); return; }   // not rated
     const helped = game.hinted || root.Local.undos > 0;
     const res = CP.result({ pub, seat, level: lastOpts.level, helped, daily: game.daily, muggins: game.muggins, bestHand: game.bestHand });
     if (game.daily) res.date = game.day;
+    res.log = log;
     const out = Profile.recordResult(res);
     const line = $("rated-line");
     if (line && out && out.elo) line.textContent = `Rating ${out.elo.after} (${out.elo.change >= 0 ? "+" : ""}${out.elo.change}).`;
@@ -889,7 +926,9 @@
   if (savedLevel && ["easy", "medium", "hard"].includes(savedLevel)) level = savedLevel;
   pressLevel();
   // a reload mid-game puts this phone back in its online room (only if it was in one)
-  if (root.Net) root.Net.resume().then((ok) => { const s = root.Net.snap; if (ok && s && s.status === "lobby") openSheet("Play a friend online", buildOnline); });
+  if (root.Net) root.Net.resume().then((ok) => {
+    if (Profile) Profile.settle(!!lsGet("online.cribbage"), "online");   // the room can't be picked up any more
+    const s = root.Net.snap; if (ok && s && s.status === "lobby") openSheet("Play a friend online", buildOnline); });
 
   root.App = { showScreen, confirm: appConfirm, get current() { return current; }, get game() { return game; }, newGame, board };
 })(typeof self !== "undefined" ? self : this);

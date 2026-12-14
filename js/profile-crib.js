@@ -44,6 +44,26 @@
     return { mode, level: mode === "computer" ? level : null, won: pub.winner === seat, daily: !!daily, extra, score: pub.scores[seat] };
   }
 
-  root.CribProfile = { LEVELS, ACHIEVEMENTS, result };
+  /** Names for the Stats tab (the game log, kit 2.0). */
+  const LOG = {
+    scoreName: "Points", othersName: "Opponent", roundsName: "Hands", seatTitle: "First deal", seats: { 1: "You dealt first", 2: "They dealt first" },
+    note: "No undo or hints. Quitting is a loss.",
+    x: { hand: { name: "Average hand" }, opp: { name: "Their average hand" }, crib: { name: "Average crib" }, peg: { name: "Pegged per hand" }, best: { name: "Best hand" }, skunk: { name: "Skunks", dp: 2 } },
+  };
+  const variantName = (o) => (o.fiveCard ? "Five-card" : o.target === 61 ? "To 61" : "To 121") + (o.muggins ? ", muggins" : "");
+  /** The details of one game for the log. reviews = every count shown, pegged = points from the play and his heels. */
+  function details({ pub, seat, reviews, pegged, firstDealer }) {
+    const avg = (f) => { const v = (reviews || []).filter(f).map((r) => r.points); return v.length ? v.reduce((a, b) => a + b, 0) / v.length : null; };
+    const mine = (r) => r.who === seat, crib = (r) => /crib$/.test(r.title);
+    const hands = (reviews || []).filter((r) => mine(r) && !crib(r)).map((r) => r.points);
+    return {
+      score: pub.scores[seat], others: [pub.scores[1 - seat]], rounds: pub.handNumber, players: 2,
+      seat: firstDealer == null ? null : firstDealer === seat ? 1 : 2,
+      x: { hand: avg((r) => mine(r) && !crib(r)), opp: avg((r) => !mine(r) && !crib(r)), crib: avg((r) => mine(r) && crib(r)),
+        peg: pub.handNumber ? (pegged || 0) / pub.handNumber : null, best: hands.length ? Math.max(...hands) : null, skunk: pub.winner === seat ? pub.skunk || 0 : 0 },
+    };
+  }
+
+  root.CribProfile = { LEVELS, ACHIEVEMENTS, LOG, variantName, details, result };
   if (typeof module !== "undefined" && module.exports) module.exports = root.CribProfile;
 })(typeof self !== "undefined" ? self : globalThis);
