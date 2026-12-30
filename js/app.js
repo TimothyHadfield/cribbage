@@ -283,7 +283,9 @@
   }
 
   // ================================================================ sheets ==
+  let sheetDone = null;   // the phone's Back closes an open sheet (profile kit)
   function openSheet(title, build, tabs) {
+    const kept = sheetDone; sheetDone = null;   // a sheet drawn again keeps its one Back step
     closeSheet();
     const back = UI.el("div", "sheet-back");
     back.id = "sheet-back";
@@ -303,8 +305,12 @@
     back.addEventListener("click", (e) => { if (e.target === back) closeSheet(); });
     document.body.appendChild(back);
     x.focus();
+    sheetDone = kept || (Profile ? Profile.backStep(closeSheet) : null);
   }
-  function closeSheet() { const b = $("sheet-back"); if (b) b.remove(); }
+  function closeSheet() {
+    const b = $("sheet-back"); if (b) b.remove();
+    const done = sheetDone; sheetDone = null; if (done) done();
+  }
   document.addEventListener("keydown", (e) => { if (e.key === "Escape" && $("sheet-back")) closeSheet(); });
 
   /** One on/off rule: a switch, with its one-line explanation behind a "?". */
