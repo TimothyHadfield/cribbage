@@ -430,6 +430,16 @@
     .count-view { --card-w: 66px; }
     .bd { font-size: 14px; }
   }
+/* the game's icon at the top left: opens the menu of all games */
+.hub { position: relative; flex: none; display: block; width: 26px; height: 26px; }
+.hub img { display: block; width: 100%; height: 100%; border-radius: 6px; }
+.hub::after { content: ""; position: absolute; inset: -8px -6px -8px -8px; }
+.topbar .hub { margin: 0 2px 0 4px; }
+.menu-card .hub { position: absolute; left: 20px; top: 25px; z-index: 1; }
+@media (max-width: 899px) { .menu-card h1 { padding-left: 36px; } }
+@media (min-width: 900px) { .menu-card .hub { position: fixed; left: 16px; top: 14px; width: 30px; height: 30px; } }
+@media (max-width: 430px) { .topbar { gap: 2px; } .topbar .icon-btn { width: 35px; } }
+@media (max-width: 375px) { .topbar .icon-btn { width: 32px; } }
 </style>
 </head>
 <body>
@@ -437,6 +447,7 @@
 <!-- ======================================================== MENU ========== -->
 <section class="screen active tbl-surface tbl-felt-green" id="screen-menu">
   <div class="menu-card">
+    <a class="hub" href="../" aria-label="All games"><img src="icon.svg" alt=""></a>
     <h1>Cribbage</h1>
     <p class="sub" id="menu-sub">Play to 121 against the computer.</p>
     <div class="menu-board" id="menu-board" aria-hidden="true"></div>
@@ -465,6 +476,7 @@
 <!-- ======================================================== GAME ========== -->
 <section class="screen" id="screen-game">
   <header class="topbar">
+    <a class="hub" href="../" aria-label="All games"><img src="icon.svg" alt=""></a>
     <button class="icon-btn" id="btn-quit" aria-label="Back to the menu" title="Menu">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 5l-7 7 7 7"/></svg>
     </button>
@@ -591,7 +603,7 @@
 <script src="js/board.js?v=20261028a"></script>
 <script src="js/profile-crib.js?v=20261214a"></script>
 <script src="js/ui.js?v=20261128a"></script>
-<script src="js/pwa.js?v=20261230c" data-version="20261230c"></script>
+<script src="js/pwa.js?v=20261230d" data-version="20261230d"></script>
 <script src="js/app.js?v=20261230b"></script>
 
 </body>
