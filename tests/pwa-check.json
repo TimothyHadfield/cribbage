@@ -1,0 +1,11 @@
+{
+  "repo": "cribbage",
+  "ready": "!!(window.App && document.querySelector('#menu-board svg'))",
+  "play": [
+    "document.querySelector('#btn-vs-cpu').click()",
+    "(async () => { const w = ms => new Promise(r => setTimeout(r, ms)); const { priv } = App.current; window.__hand = App.current.pub.handNumber; Local.submit({ type: 'discard', cards: priv.hand.slice(0, 2) }); for (let i = 0; i < 80; i++) { const c = App.current; if (!c) break; if (c.pub.phase === 'cut' && !c.thinking) Local.submit({ type: 'cut' }); if (c.pub.phase === 'pegging') { if (c.pub.pegPlayed1.length) break; if (c.pub.pegTurn === 0 && !c.thinking) { const k = c.priv.hand.find(q => c.pub.pegCount + Score.valueOf(q) <= 31); if (k != null) Local.submit({ type: 'play', card: k }); } } await w(150); } })()"
+  ],
+  "played": "(() => { const c = App.current; return !!c && c.pub.phase === 'pegging' && c.pub.pegPlayed1.length > 0; })()",
+  "safe": "localStorage.removeItem('cribbage.save.v1')",
+  "debug": "JSON.stringify(App.current ? { phase: App.current.pub.phase, turn: App.current.pub.pegTurn, them: App.current.pub.pegPlayed1 } : null)"
+}

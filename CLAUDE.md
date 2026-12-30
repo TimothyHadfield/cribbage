@@ -18,7 +18,7 @@ step, no dependencies for the site itself.
 - `js/board.js` — SVG wooden peg board with leapfrog hops.
 - `js/ui.js` — DOM builders (cards via the table kit). `js/app.js` — controller (screens, sheets, sounds, save/resume, stats).
 - `js/profile-crib.js` — My stats glue: levels (measured Elo), achievements, result mapping.
-- Shared kit copies, byte-identical, never edit here: `js/table.js`, `css/table.css` (`_table` 1.0.2), `js/fx.js` (`_fx` 1.0.3), `js/profile.js`, `css/profile.css` (`_profile` 1.0.1).
+- Shared kit copies, byte-identical, never edit here: `js/table.js`, `css/table.css` (`_table` 1.0.2), `js/fx.js` (`_fx` 1.0.3), `js/profile.js`, `css/profile.css` (`_profile`), `sw.js`, `js/pwa.js`, `tools/make-icons.mjs`, `tools/pwa-check.mjs` (`_pwa` 1.5.0; settings in `manifest.webmanifest`, `tests/pwa-check.json`; icons in `icons/`).
 - Online: `js/game-online.js` (kit `_online/online.js` v2, byte-identical, never edit; named so because `js/online.js` is the old dead file), `js/crib-online.js` (rules adapter for the kit), `js/net.js` (transport: rooms, lobby events, `submit`). Tests: `test/online.test.mjs` (node), `test/ui.online.mjs <url> [outDir]` (two headless phones on real Firestore).
 - Dead, not loaded: `js/online.js`, `js/firebase-config.js`, `firestore.rules`, `firebase.json`, `test/rules.test.js` (old own-project online setup).
 - `tools/measure-levels.js` — self-play Elo gaps between levels.
@@ -31,6 +31,8 @@ step, no dependencies for the site itself.
 - `node test/score.test.js`, `engine.test.js`, `muggins.test.js`, `local.test.js`, `variants.test.js`, `fair.test.js`, `same-as-baseline.test.js` — seconds each; `ai.test.js` ~2 min (Hard's search in the level matches).
 - `node test/exhaustive.test.js` — about 6 minutes; run after any change to `score.js` or `engine.js`.
 - `node test/fit-ui.mjs <url> [shotDir]` — layout/size check at 6 screen sizes against a local server (~1 min); run after any CSS or layout change.
+- `node test/keep-save-ui.mjs [--dir <folder>] [--shots <folder>]` — leaving or replacing a game asks first (serves itself).
+- `node tools/pwa-check.mjs` — opens offline, keeps a game, picks up a new build (serves itself).
 - `node tools/measure-levels.js 3000` — a few minutes; re-run after AI changes and update `js/profile-crib.js` LEVELS.
 
 ## Deploy

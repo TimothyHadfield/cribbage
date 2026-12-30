@@ -126,8 +126,11 @@
     Profile.begin({ key: game.key || "c0", mode: "computer", level: lastOpts.level, players: 2, variant: CP.variantName(lastOpts), daily: game.daily, seed: lastOpts.seed });
   }
   const challenge = () => !!Profile && Profile.isChallenge(online() ? "online" : "g");
+  const chalOpen = () => { const o = Profile && Profile.openGame(); return !!(o && o.c); };
   /** A saved challenge game would be lost: ask first. */
-  const giveUpSaved = () => (Profile ? Profile.confirmQuit("g", { title: "Give up your challenge game?", ok: "Give up" }) : Promise.resolve(true));
+  const giveUpChal = () => (Profile ? Profile.confirmQuit("g", { title: "Give up your challenge game?", ok: "Give up" }) : Promise.resolve(true));
+  /** A new game takes the place of the saved one: ask first, whatever kind it is. */
+  const giveUpSaved = () => (chalOpen() ? giveUpChal() : readSave() ? appConfirm("Start a new game? Your saved game will be lost.", "Start new") : Promise.resolve(true));
   function newGame(opts) {
     lastOpts = opts;
     gameSeq++;
@@ -166,8 +169,8 @@
   async function startDaily() {
     if (!Profile) return;
     if (Profile.daily.played()) { Profile.openPanel({ tab: "daily" }); return; }
+    if (Profile.isOpen && Profile.isOpen()) Profile.closePanel();   // first, or the question sits behind it
     if (!(await giveUpSaved())) return;
-    if (Profile.isOpen && Profile.isOpen()) Profile.closePanel();
     const day = Profile.daily.date();
     newGame({ level: "hard", muggins, yourName: "You", cpuName: "Computer", daily: true, day, seed: Profile.daily.seed(day, "deal") });
   }
@@ -246,8 +249,8 @@
     if ($("sheet-back") && !online()) openSheet("Play a friend online", buildOnline);
   }
   $("btn-online").addEventListener("click", async () => {
-    if (!(await giveUpSaved())) return;
-    if (Profile && Profile.openGame() && Profile.openGame().c) { Profile.abandon(); lsDel(SAVE_KEY); paintMe(); }
+    if (!(await giveUpChal())) return;   // a regular saved game just waits on the menu
+    if (chalOpen()) { Profile.abandon(); lsDel(SAVE_KEY); paintMe(); }
     netMsg = ""; openSheet("Play a friend online", buildOnline); });
   document.addEventListener("net:room", (e) => {
     const s = e.detail;
@@ -263,8 +266,8 @@
   document.addEventListener("net:error", (e) => netToast(e.detail));
   function enterOnline(s) {
     closeSheet();
-    lsDel(SAVE_KEY);
-    if (Profile) Profile.abandon();
+    // a saved game against the computer keeps its save and its record: Resume is there again after this one
+    if (!readSave()) { lsDel(SAVE_KEY); if (Profile) Profile.abandon(); }
     root.Local.stop();
     gameSeq++;
     lastOpts = null;
@@ -441,15 +444,16 @@
     if (live && game && game.daily) {
       if (!(await appConfirm("Leave the Daily game? It counts as a loss.", "Leave"))) return;
       if (Profile && !game.recorded) { game.recorded = true; Profile.recordResult({ mode: "computer", level: "hard", won: false, daily: true, date: game.day, log: { abort: true } }); }
-    }
+    } else if (live && !online() && !(await appConfirm("Leave this game? It will be lost.", "Leave"))) return;
     leaveGame();
   });
 
   function leaveGame() {
-    if (Profile) Profile.abandon(online() ? "online" : "g");   // nothing open any more = nothing happens
-    if (online() || (root.Net && root.Net.active)) root.Net.leave();
+    const wasOnline = online();
+    if (Profile) Profile.abandon(wasOnline ? "online" : "g");   // nothing open any more = nothing happens
+    if (wasOnline || (root.Net && root.Net.active)) root.Net.leave();
     root.Local.stop();
-    lsDel(SAVE_KEY);
+    if (!wasOnline) lsDel(SAVE_KEY);   // leaving a friend's room never touches the saved game
     if (fan && fan.disconnect) fan.disconnect();
     fan = null; current = null; prev = null; selected = []; hint = null;
     countToken++;
@@ -920,6 +924,17 @@
     const node = e.target.closest && e.target.closest(".tbl-card");
     if (node && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); node.click(); }
   });
+
+  // A new version may reload the page by itself only when nothing would be lost: on the menu with no saved
+  // game, or on a finished game against the computer. Never in or near an online room, or with anything open.
+  if (root.PWA) root.PWA.safeToReload = () => {
+    if (online() || netBusy || (root.Net && root.Net.active) || lsGet("online.cribbage")) return false;
+    if (document.querySelector("#sheet-back, .dialog-back, .pf-ov") || (Profile && Profile.isOpen && Profile.isOpen())) return false;
+    const a = document.activeElement;
+    if (a && /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName)) return false;
+    if (current) return current.pub.winner !== null && Date.now() > finaleUntil;
+    return !readSave();
+  };
 
   // ------------------------------------------------------------------ boot
   const savedLevel = lsGet(LEVEL_KEY);

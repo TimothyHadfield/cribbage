@@ -5,3 +5,7 @@ js/profile.js -text
 css/table.css -text
 css/profile.css -text
 js/game-online.js -text
+js/pwa.js -text
+sw.js -text
+tools/make-icons.mjs -text
+tools/pwa-check.mjs -text
