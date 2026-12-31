@@ -274,6 +274,10 @@
     game = { id: gameSeq, daily: false, day: null, hinted: false, recorded: false, muggins: false, bestHand: 0, reviews: [], seen: {}, pegged: 0, firstDealer: null };
     selected = []; hint = null; prev = null; current = null; claimVal = 0;
     const opp = s.seats[1 - s.mySeat] || {};
+    // Back on the end screen of a finished room (a reload): it is already recorded, unless it ended while this
+    // page was closed. Then the game this browser began in the room is still open.
+    const open = Profile && Profile.openGame("online");
+    if (s.status === "finished" && !(open && open.key === s.code)) game.recorded = true;
     if (Profile && s.status === "playing") Profile.begin({ slot: "online", key: s.code, mode: "online", players: 2, variant: "To 121" });
     const mark = document.querySelector("[data-pf-mark]"); if (mark) { mark.dataset.pfMark = "online"; if (Profile) Profile.refreshChallenge(); }
     gameTitle.textContent = "Online · room " + s.code;
