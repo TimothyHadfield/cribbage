@@ -75,6 +75,68 @@ async function run(tag, engine, ctxOpt) {
     ok(t.log.length === 1 && t.games === 1, `${tag}: once (${t.log.length}, ${t.games})`);
   });
 
+  await step("online averages", async () => {
+    await fresh(true);
+    await online("DDDDD", "playing"); await online("DDDDD", "playing", { handNumber: 5 }); await online("DDDDD", "finished", WON);
+    let g = (await totals()).log[0];
+    ok(g.x && g.x.peg != null, `${tag}: a game seen from start to end keeps its pegging average (${JSON.stringify(g.x)})`);
+    await fresh(true);
+    await online("EEEEE", "playing"); await load(); await online("EEEEE", "playing", { handNumber: 5 }); await online("EEEEE", "finished", WON);
+    g = (await totals()).log[0];
+    ok(g && g.r === "w" && !(g.x && ["hand", "opp", "crib", "peg", "best"].some((k) => g.x[k] != null)), `${tag}: after a reload in the middle there are no half averages (${JSON.stringify(g && g.x)})`);
+  });
+
+  const save = () => p.evaluate(() => JSON.parse(localStorage.getItem("cribbage.save.v1") || "null"));
+  const ask = () => p.evaluate(() => { const d = document.querySelector(".dialog-msg"); return d ? d.textContent : null; });
+
+  await step("Enter on Cancel", async () => {
+    await fresh(); await p.click("#btn-vs-cpu"); await p.waitForTimeout(250);
+    await p.click("#btn-quit"); await p.waitForTimeout(150);
+    await p.focus(".dialog-actions button:first-child"); await p.keyboard.press("Enter"); await p.waitForTimeout(200);
+    ok(!(await ask()) && (await save()), `${tag}: Enter on Cancel keeps the game`);
+    if (await save()) {
+      await p.click("#btn-quit"); await p.waitForTimeout(150); await p.keyboard.press("Enter"); await p.waitForTimeout(200);
+      ok(!(await ask()) && !(await save()), `${tag}: Enter as the question opens still says yes`);
+    }
+  });
+
+  await step("hint", async () => {
+    await fresh(); await p.click("#btn-vs-cpu"); await p.waitForTimeout(250);
+    await p.click("text=What should I throw?"); await p.waitForTimeout(150); await load();
+    ok((await save()).game.hinted === true, `${tag}: a hint is remembered after a reload`);
+    await p.click("#btn-resume"); await p.waitForTimeout(200);
+    ok(await p.evaluate(() => App.game.hinted === true), `${tag}: and in the resumed game`);
+  });
+
+  await step("Daily", async () => {
+    await fresh(); await p.click("#btn-daily"); await p.waitForTimeout(250);
+    const key = (await save()).game.key; await load();
+    await p.click("#btn-daily"); await p.waitForTimeout(250);
+    if (await ask()) { await p.click(".dialog-actions button:last-child"); await p.waitForTimeout(250); }
+    let s = await save();
+    ok(s && s.game.key === key, `${tag}: Daily again goes on with today's game, never the same cards afresh`);
+    await load(); await p.click("#btn-vs-cpu"); await p.waitForTimeout(200);
+    ok(/Daily game counts as a loss/.test(await ask()), `${tag}: another game over an unfinished Daily says what it costs (${await ask()})`); await shot("2-daily-question");
+    await p.click(".dialog-actions button:first-child"); await p.waitForTimeout(150);
+    let t = await totals();
+    ok(t.log.length === 0 && (await save()).game.key === s.game.key, `${tag}: Cancel records nothing`);
+    await p.click("#btn-vs-cpu"); await p.waitForTimeout(200); await p.click(".dialog-actions button:last-child"); await p.waitForTimeout(250);
+    t = await totals(); s = await save();
+    ok(t.log.length === 1 && t.games === 1 && s && !s.game.daily, `${tag}: Start new records one loss (${t.log.length}, ${t.games}, ${t.log[0] && t.log[0].r})`);
+    ok(await p.evaluate(() => Profile.daily.played()), `${tag}: and today's Daily is used up`);
+  });
+
+  await step("yesterday's Daily", async () => {
+    await fresh(); await p.click("#btn-daily"); await p.waitForTimeout(250); await load();
+    await p.evaluate(() => { const s = JSON.parse(localStorage.getItem("cribbage.save.v1")); s.game.day = "2026-01-02"; localStorage.setItem("cribbage.save.v1", JSON.stringify(s)); });
+    await load(); await p.click("#btn-daily"); await p.waitForTimeout(200);
+    ok(/counts as a loss/.test(await ask()), `${tag}: an unfinished Daily from another day asks first`);
+    await p.click(".dialog-actions button:last-child"); await p.waitForTimeout(250);
+    const t = await totals(), s = await save();
+    ok(t.log.length === 1 && s.game.daily && s.game.day !== "2026-01-02", `${tag}: it is one loss, and today's starts (${t.log.length}, ${s.game.day})`);
+    ok(!(await p.evaluate(() => Profile.daily.played())), `${tag}: today's isn't used up by it`);
+  });
+
   ok(!errs.length, `${tag}: no page errors ${errs.slice(0, 2).join(" | ")}`);
   await b.close();
 }

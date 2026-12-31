@@ -130,7 +130,21 @@
   /** A saved challenge game would be lost: ask first. */
   const giveUpChal = () => (Profile ? Profile.confirmQuit("g", { title: "Give up your challenge game?", ok: "Give up" }) : Promise.resolve(true));
   /** A new game takes the place of the saved one: ask first, whatever kind it is. */
-  const giveUpSaved = () => (chalOpen() ? giveUpChal() : readSave() ? appConfirm("Start a new game? Your saved game will be lost.", "Start new") : Promise.resolve(true));
+  async function giveUpSaved() {
+    if (chalOpen()) return giveUpChal();
+    const s = readSave();
+    if (!s) return true;
+    if (!s.game.daily) return appConfirm("Start a new game? Your saved game will be lost.", "Start new");
+    if (!(await appConfirm("Start a new game? The Daily game counts as a loss.", "Start new"))) return false;
+    dailyLoss(s.game);
+    return true;
+  }
+  /** Leaving an unfinished Daily game is a loss, by "<" or by starting another game. */
+  function dailyLoss(g) {
+    if (!Profile || g.recorded) return;
+    g.recorded = true;
+    Profile.recordResult({ mode: "computer", level: "hard", won: false, daily: true, date: g.day, log: { abort: true } });
+  }
   function newGame(opts) {
     lastOpts = opts;
     gameSeq++;
@@ -170,8 +184,9 @@
     if (!Profile) return;
     if (Profile.daily.played()) { Profile.openPanel({ tab: "daily" }); return; }
     if (Profile.isOpen && Profile.isOpen()) Profile.closePanel();   // first, or the question sits behind it
+    const day = Profile.daily.date(), s = readSave();
+    if (s && s.game.daily && s.game.day === day) { resumeGame(); return; }   // today's is already on: never the same cards again
     if (!(await giveUpSaved())) return;
-    const day = Profile.daily.date();
     newGame({ level: "hard", muggins, yourName: "You", cpuName: "Computer", daily: true, day, seed: Profile.daily.seed(day, "deal") });
   }
   $("btn-daily").addEventListener("click", startDaily);
@@ -277,7 +292,9 @@
     // Back on the end screen of a finished room (a reload): it is already recorded, unless it ended while this
     // page was closed. Then the game this browser began in the room is still open.
     const open = Profile && Profile.openGame("online");
-    if (s.status === "finished" && !(open && open.key === s.code)) game.recorded = true;
+    const back = !!(open && open.key === s.code);
+    if (s.status === "finished" && !back) game.recorded = true;
+    game.partial = back;   // the hands before the reload were not seen by this page: no averages from the rest
     if (Profile && s.status === "playing") Profile.begin({ slot: "online", key: s.code, mode: "online", players: 2, variant: "To 121" });
     const mark = document.querySelector("[data-pf-mark]"); if (mark) { mark.dataset.pfMark = "online"; if (Profile) Profile.refreshChallenge(); }
     gameTitle.textContent = "Online · room " + s.code;
@@ -433,7 +450,10 @@
       const done = (answer) => { document.removeEventListener("keydown", onKey, true); back.remove(); resolve(answer); };
       const onKey = (e) => {
         if (e.key === "Escape") { e.preventDefault(); done(false); }
-        else if (e.key === "Enter") { e.preventDefault(); done(true); }
+        else if (e.key === "Enter") {
+          if (box.contains(document.activeElement) && document.activeElement.tagName === "BUTTON") return;   // Enter presses the button it is on
+          e.preventDefault(); done(true);
+        }
       };
       row.appendChild(UI.button("Cancel", "ghost", () => done(false)));
       const ok = UI.button(okText || "OK", "primary", () => done(true));
@@ -453,7 +473,7 @@
     if (live && online() && !(await appConfirm("Leave the room? A computer takes your seat.", "Leave"))) return;
     if (live && game && game.daily) {
       if (!(await appConfirm("Leave the Daily game? It counts as a loss.", "Leave"))) return;
-      if (Profile && !game.recorded) { game.recorded = true; Profile.recordResult({ mode: "computer", level: "hard", won: false, daily: true, date: game.day, log: { abort: true } }); }
+      dailyLoss(game);
     } else if (live && !online() && !(await appConfirm("Leave this game? It will be lost.", "Leave"))) return;
     leaveGame();
   });
@@ -721,6 +741,7 @@
         if (!challenge()) actionsBox.appendChild(UI.button("What should I throw?", "ghost small", () => {
           hint = AI.analyseDiscards(priv.hand, pub.dealer === seat, "hard").sort((a, b) => b.value - a.value)[0];
           if (game) game.hinted = true;
+          saveGame();   // a reload must not forget it
           if (Profile) Profile.used("hint", online() ? "online" : "g");
           render();
         }));
@@ -886,7 +907,7 @@
       }, 450);
     }
     if (!Profile) return;
-    const log = CP.details({ pub, seat, reviews: game.reviews, pegged: game.pegged, firstDealer: game.firstDealer });
+    const log = CP.details({ pub, seat, reviews: game.reviews, pegged: game.pegged, firstDealer: game.firstDealer, partial: game.partial });
     if (online()) { Profile.recordResult({ mode: "online", level: null, won, score: log.score, log: Object.assign(log, { slot: "online" }) }); paintMe(); return; }   // not rated
     const helped = game.hinted || root.Local.undos > 0;
     const res = CP.result({ pub, seat, level: lastOpts.level, helped, daily: game.daily, muggins: game.muggins, bestHand: game.bestHand });

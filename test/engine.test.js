@@ -357,6 +357,77 @@ function atCut(handA, handB, deckCodes, dealer) {
   eq(overshot, 0, "every winner finishes on exactly 121, and the loser below it");
 }
 
+// ------------------------------------------------- what the screen is told
+{
+  // the pegging callout shows the log lines that are new since the last view, so
+  // the line count must keep rising after the log is trimmed (it stuck at 60, and
+  // from about the 7th hand the "fifteen for 2" text stayed empty)
+  let blank = 0, scoring = 0, longest = 0;
+  for (let g = 0; g < 30; g++) {
+    const rng = seeded(900 + g);
+    let st = E.initGame(P, rng);
+    for (let k = 0; k < 6000 && st.winner === null; k++) {
+      let a;
+      if (st.phase === "discard") { const p = st.dealt[0].length ? 1 : 0; a = { type: "discard", by: st.uids[p], cards: st.hands[p].slice(0, 2) }; }
+      else if (st.phase === "cut") a = { type: "cut", by: st.uids[E.other(st.dealer)] };
+      else if (st.phase === "pegging") { const p = st.peg.turn; a = { type: "play", by: st.uids[p], card: E.legalPlays(st, p)[0] }; }
+      else a = { type: "next", by: "a" };
+      const before = E.publicView(st);
+      st = E.applyAction(st, a, rng).state;
+      const now = E.publicView(st);
+      longest = Math.max(longest, now.logCount);
+      if (a.type === "play" && now.scores[0] + now.scores[1] > before.scores[0] + before.scores[1]) {
+        scoring++;
+        if (now.logCount <= before.logCount) blank++;
+      }
+    }
+    ok(st.log.length <= 60, "the stored log stays short");
+  }
+  ok(scoring > 300 && longest > 60, "the games are long enough to trim the log (" + longest + " lines)");
+  eq(blank, 0, "every scoring play brings a new log line (of " + scoring + ")");
+
+  // a game saved before the running count existed carries on from its log
+  const old = E.initGame(P, seeded(4));
+  delete old.logTotal;
+  const was = E.publicView(old).logCount;
+  eq(was, old.log.length, "an old save starts from its own log");
+  let st = act(old, { type: "discard", by: "a", cards: old.hands[0].slice(0, 2) }).state;
+  st = act(st, { type: "discard", by: "b", cards: st.hands[1].slice(0, 2) }).state;
+  st = act(st, { type: "cut", by: st.uids[E.other(st.dealer)] }).state;
+  ok(E.publicView(st).logCount > was, "and counts on from there");
+}
+
+// ------------------------------------------- one play, one move of the peg
+{
+  const pegging = (hands, seq, scores) => {
+    const st = E.initGame(P, seeded(3));
+    st.phase = "pegging"; st.dealer = 1; st.starter = c1("KH");
+    st.hands = hands; st.dealt = [C("5H 5D 2C 3C"), C("5S 8D 9D 7H")];
+    st.peg = { turn: 0, seq, played: [[], seq.slice()], lastPlayer: 1 };
+    st.scores = scores.slice(); st.prevScores = scores.slice();
+    return st;
+  };
+  // 5 + 5 + 5 = fifteen (2) and three of a kind (6)
+  let r = act(pegging([C("5H 2C"), C("9D")], C("5S 5D"), [10, 0]), { type: "play", by: "a", card: c1("5H") });
+  eq(r.state.scores[0], 18, "fifteen and three of a kind: 8 points");
+  eq(r.state.prevScores[0], 10, "the back peg stays where the front one was before the play");
+  // 8 + 7 = fifteen (2), and it is the last card (1)
+  r = act(pegging([C("7H"), []], C("8D"), [10, 0]), { type: "play", by: "a", card: c1("7H") });
+  eq(r.state.phase, "show", "that was the last card");
+  eq(r.state.scores[1], 0, "the dealer has not counted yet");
+  const counted = r.state.show.points;
+  eq(r.state.scores[0], 13 + counted, "fifteen, last card, then the non-dealer's hand");
+  eq(r.state.prevScores[0], counted ? 13 : 10, "the count of the hand is its own move of the peg");
+  // a third nine (6) at 27, where neither the king nor the queen fits: a go as well (1)
+  r = act(pegging([C("9S QD"), C("KC")], C("9H 9D"), [10, 0]), { type: "play", by: "a", card: c1("9S") });
+  eq(r.state.phase, "pegging", "the play goes on after a go");
+  eq(r.state.scores[0], 17, "three of a kind and the go: 7 points");
+  eq(r.state.prevScores[0], 10, "still one move of the peg");
+  // two plays in a row are two moves
+  r = act(pegging([C("5H 2C"), C("10S")], C("KD"), [10, 0]), { type: "play", by: "a", card: c1("5H") });
+  eq(r.state.prevScores[0], 10, "fifteen for 2 leaves the back peg at 10");
+}
+
 // ---------------------------------------------------------------- results
 if (failures.length) {
   console.log(`\n  ${passed} passed, ${failures.length} FAILED\n`);

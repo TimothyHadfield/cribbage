@@ -32,6 +32,7 @@ step, no dependencies for the site itself.
 - `node test/exhaustive.test.js` — about 6 minutes; run after any change to `score.js` or `engine.js`.
 - `node test/fit-ui.mjs <url> [shotDir]` — layout/size check at 6 screen sizes against a local server (~1 min); run after any CSS or layout change.
 - `node test/keep-save-ui.mjs [--dir <folder>] [--shots <folder>]` — leaving or replacing a game asks first (serves itself).
+- `node test/results-ui.mjs [--dir <folder>] [--shots <folder>]` — every game counts once with the right details, also after a reload; Daily, hint, Enter on Cancel (serves itself, no Firestore).
 - `node tools/pwa-check.mjs` — opens offline, keeps a game, picks up a new build (serves itself).
 - `node tools/measure-levels.js 3000` — a few minutes; re-run after AI changes and update `js/profile-crib.js` LEVELS.
 

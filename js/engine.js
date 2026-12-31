@@ -136,6 +136,8 @@
    */
   function log(state, text, by, points) {
     state.log.push({ text, by: by == null ? null : by, points: points || 0 });
+    // how many lines there ever were (a save from before this count starts from its own log)
+    state.logTotal = state.logTotal == null ? state.log.length : state.logTotal + 1;
     if (state.log.length > 60) state.log.splice(0, state.log.length - 60);
   }
 
@@ -221,13 +223,17 @@
     s.peg.played[p].push(card);
     s.peg.lastPlayer = p;
 
+    // One play is one move of the peg, however many things it scores: the back
+    // peg stays where the front one was before the card.
+    const before = s.scores[p];
     const r = S.scorePegPlay(s.peg.seq);
     for (const it of r.items) {
       award(s, p, it.points, it.label);
+      s.prevScores[p] = before;
       if (s.winner !== null) return { ok: true, state: s };
     }
 
-    advancePeg(s, rng);
+    advancePeg(s, rng, before);
     return { ok: true, state: s };
   }
 
@@ -242,7 +248,7 @@
    * legal card has no decision to make, and making them click one only creates
    * a way for an online game to stall.
    */
-  function advancePeg(s, rng) {
+  function advancePeg(s, rng, before) {
     const last = s.peg.lastPlayer;
     const count = S.pegCount(s.peg.seq);
     const spent = s.hands[0].length === 0 && s.hands[1].length === 0;
@@ -262,6 +268,7 @@
       return;
     } else {
       award(s, last, 1, spent ? "Last card" : "Go");
+      if (before != null) s.prevScores[last] = before;   // same card, same move of the peg
       if (s.winner !== null) return;
       if (s.fiveCard) return toShow(s);
       resetCount(s, last);
@@ -386,7 +393,7 @@
       revealed0: revealed && isRevealed(s, 0) ? s.dealt[0].slice() : [],
       revealed1: revealed && isRevealed(s, 1) ? s.dealt[1].slice() : [],
       log: s.log.slice(-12),
-      logCount: s.log.length,   // lets a viewer tell which of those 12 lines are new
+      logCount: s.logTotal == null ? s.log.length : s.logTotal,   // lets a viewer tell which of those 12 lines are new
       winner: s.winner,
       skunk: s.skunk,
       target: targetOf(s),

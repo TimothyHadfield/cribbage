@@ -47,3 +47,9 @@ One entry per session, newest last. Older entries move to `docs/archive/`.
 - **Built:** `giveUpSaved` / `btn-quit` in `js/app.js` ask with the site's own `appConfirm`; opening or leaving an online room no longer deletes the saved game (found on the way); `_pwa` kit 1.5.0 installed; `PWA.safeToReload` keeps updates away from a game, an online room or an open box.
 - **Verified how:** `test/keep-save-ui.mjs` failed on the old build, passes at 393 (WebKit) and 1440 (Chromium); `tools/pwa-check.mjs` 4/18 on the old build, 18/18 now; node suites all pass (exhaustive not re-run: score/engine untouched).
 - **Open:** wording of the two questions is Tim's to change. Giving up a saved Daily game this way isn't counted as a loss (as before).
+
+## 2026-12-31 — code review fixes (builder)
+- **Asked (Tim, via manager):** "a code review would be good, but also something where it would actually be improved in some way aswell".
+- **Built:** the findings of the 12-31 review that sit in this game's own code; list in `PROGRESS.md` START HERE. The two in the copied online kit wait for the kit rollout.
+- **Verified how:** new tests in `test/engine.test.js` and `test/results-ui.mjs`, seen failing on the old code first; WebKit 393 and Chromium 1440.
+- **Open:** a real online room was not played.

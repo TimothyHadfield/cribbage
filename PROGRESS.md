@@ -1,7 +1,8 @@
 # Cribbage — progress
 
 ## START HERE
-Last updated 2026-12-30 (new-user bug fixes: a saved or running game is never thrown away without a question; opens offline).
+Last updated 2026-12-31 (code review fixes, `node test/results-ui.mjs`): an online end screen reloaded no longer records the game twice; the pegging callout no longer goes blank after 60 log lines (`state.logTotal`, published as `logCount`); one play is one move of the back peg, so the score box shows the whole gain; Enter on Cancel cancels; an online game reloaded midway leaves out its averages (`game.partial`); a hint survives a reload. **Daily:** tapping Daily with today's game unfinished goes on with it, and starting another game over it counts as a loss, as "<" already did. Before that 2026-12-30: a saved or running game is never thrown away without a question; opens offline.
+**Left for the online kit rollout (kit code, never edited here):** a computer that takes over a friend's seat rushes the counting (needs a kit hook, e.g. `game.skipBot`), and `js/game-online.js` is an old copy (the host leaving a finished room wipes the friend's end screen). With the new kit, rooms use 2-digit codes: the join box in `js/app.js` takes only 5 letters. "Find players" stays off.
 Read order: this file → [CLAUDE.md](CLAUDE.md) (file map, run/test/deploy) → [README.md](README.md) (design; its "Online play" section describes the OLD own-project setup, now dead; live online uses `_online`, see Status) → [chat.md](chat.md) (session log). Pre-October notes: [docs/archive/PROGRESS-2026-08-10.md](docs/archive/PROGRESS-2026-08-10.md).
 
 Live: https://timothyhadfield.github.io/cribbage/ · Repo: `TimothyHadfield/cribbage` (public) · Card on the Board & Card Games hub: yes.
@@ -71,6 +72,7 @@ Brought up to the 2026-10 wave games (improve-1027): table look, wooden peg boar
 
 ## NOT verified
 - Real iPhone Safari (WebKit via Playwright only).
+- The 2026-12-31 online fixes on a real room: tested with made-up states in place of `js/net.js`, never on the live Firestore.
 - Sounds actually audible (headless has no audio).
 - Peg hop animation judged from code + still frames only.
 - Resume across an actual iOS tab eviction (tested by page reload).

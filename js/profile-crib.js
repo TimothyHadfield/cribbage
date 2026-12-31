@@ -51,16 +51,18 @@
     x: { hand: { name: "Average hand" }, opp: { name: "Their average hand" }, crib: { name: "Average crib" }, peg: { name: "Pegged per hand" }, best: { name: "Best hand" }, skunk: { name: "Skunks", dp: 2 } },
   };
   const variantName = (o) => (o.fiveCard ? "Five-card" : o.target === 61 ? "To 61" : "To 121") + (o.muggins ? ", muggins" : "");
-  /** The details of one game for the log. reviews = every count shown, pegged = points from the play and his heels. */
-  function details({ pub, seat, reviews, pegged, firstDealer }) {
+  /** The details of one game for the log. reviews = every count shown, pegged = points from the play and his heels.
+   * partial = the page was reloaded during an online game, so it didn't see every hand: no averages then. */
+  function details({ pub, seat, reviews, pegged, firstDealer, partial }) {
     const avg = (f) => { const v = (reviews || []).filter(f).map((r) => r.points); return v.length ? v.reduce((a, b) => a + b, 0) / v.length : null; };
     const mine = (r) => r.who === seat, crib = (r) => /crib$/.test(r.title);
     const hands = (reviews || []).filter((r) => mine(r) && !crib(r)).map((r) => r.points);
+    const skunk = pub.winner === seat ? pub.skunk || 0 : 0;
     return {
       score: pub.scores[seat], others: [pub.scores[1 - seat]], rounds: pub.handNumber, players: 2,
       seat: firstDealer == null ? null : firstDealer === seat ? 1 : 2,
-      x: { hand: avg((r) => mine(r) && !crib(r)), opp: avg((r) => !mine(r) && !crib(r)), crib: avg((r) => mine(r) && crib(r)),
-        peg: pub.handNumber ? (pegged || 0) / pub.handNumber : null, best: hands.length ? Math.max(...hands) : null, skunk: pub.winner === seat ? pub.skunk || 0 : 0 },
+      x: partial ? { hand: null, opp: null, crib: null, peg: null, best: null, skunk } : { hand: avg((r) => mine(r) && !crib(r)), opp: avg((r) => !mine(r) && !crib(r)), crib: avg((r) => mine(r) && crib(r)),
+        peg: pub.handNumber ? (pegged || 0) / pub.handNumber : null, best: hands.length ? Math.max(...hands) : null, skunk },
     };
   }
 
