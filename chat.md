@@ -53,3 +53,7 @@ One entry per session, newest last. Older entries move to `docs/archive/`.
 - **Built:** the findings of the 12-31 review that sit in this game's own code; list in `PROGRESS.md` START HERE. The two in the copied online kit wait for the kit rollout.
 - **Verified how:** new tests in `test/engine.test.js` and `test/results-ui.mjs`, seen failing on the old code first; WebKit 393 and Chromium 1440.
 - **Open:** a real online room was not played.
+
+## 2027-01-01 — shared kits (builder rollout-C)
+- **Built:** `js/game-online.js` e980ca45 (was two months old), profile 2.5.2, fx 1.0.4; 2-digit codes in the join box, `skipBot` for the counting, closing the sheet calls off a join.
+- **Verified how:** two pages on the Firebase emulators with the rollout's `kit-browser-check.mjs`; the changed behaviours seen failing on the old build.

@@ -12,14 +12,14 @@
  * ==========================================================================*/
 (function (root) {
   "use strict";
-  let room = null, loading = null, snap = null;
+  let room = null, loading = null, snap = null, asks = 0;
 
   const emit = (name, detail) => root.document.dispatchEvent(new root.CustomEvent(name, { detail }));
 
   function load() {
     if (room) return Promise.resolve(room);
     if (!loading) {
-      loading = import("./game-online.js?v=a3d0418b").then((m) => {
+      loading = import("./game-online.js?v=e980ca45").then((m) => {
         room = m.createOnline({ game: root.CribOnline.game, gameId: "cribbage", botDelayMs: 900 });
         room.on("change", onChange);
         room.on("error", (msg) => emit("net:error", typeof msg === "string" ? msg : (msg && msg.message) || "Online error"));
@@ -46,7 +46,12 @@
       try { const o = await load(); return await o.createRoom({ name, seats: ["human", withComputer ? "computer" : "empty"], options: { level: "medium" } }); }
       catch (e) { return fail(e); }
     },
-    async join(code, name) { try { const o = await load(); return await o.joinRoom(code, name); } catch (e) { return fail(e); } },
+    /** Left before the host answered, or while the kit was still loading: { ok: false, message: "", left: true }, nothing to show. */
+    async join(code, name) {
+      const ask = ++asks;
+      try { const o = await load(); return ask === asks ? await o.joinRoom(code, name) : { ok: false, message: "", left: true }; }
+      catch (e) { return ask === asks ? fail(e) : { ok: false, message: "", left: true }; }
+    },
     async start() { return room ? room.start() : fail(); },
     async setSeat(i, kind) { return room ? room.setSeat(i, kind) : fail(); },
     /** Same shape as Local.submit: answers at once; a refusal arrives as a `net:error`. */
@@ -55,7 +60,7 @@
       room.act(action).then((r) => { if (r && !r.ok && r.message) emit("net:error", r.message); });
       return { ok: true };
     },
-    async leave() { const r = room; snap = null; if (r) await r.leave(); },
+    async leave() { const r = room; snap = null; asks++; if (r) await r.leave(); },
     /** After a reload: back into the room this browser was in, if any. Only loads the kit when it was in one. */
     async resume() {
       try { if (!root.localStorage.getItem("online.cribbage")) return false; } catch (e) { return false; }   // the kit's own "which room was I in" key

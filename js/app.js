@@ -196,7 +196,7 @@
   // lobby; once the host starts, the game screen draws from net.js exactly as
   // it does from local.js.
   const NAME_KEY = "cribbage.netname.v1";
-  let netBusy = false, netMsg = "";
+  let netBusy = false, netMsg = "", joining = false, netTry = 0;
   function netToast(text) {
     let t = $("net-toast");
     if (!t) { t = UI.el("div", "net-toast"); t.id = "net-toast"; t.setAttribute("role", "status"); document.body.appendChild(t); }
@@ -210,7 +210,7 @@
     if (s && s.status === "joining") {
       body.appendChild(UI.el("p", "set-why", s.askingHost ? "Waiting for the host to let you in…" : `Joining ${s.code || ""}…`));
       const row = UI.el("div", "net-row");
-      row.appendChild(UI.button("Cancel", "ghost", () => { root.Net.leave(); closeSheet(); }));
+      row.appendChild(UI.button("Cancel", "ghost", () => { callOff(); closeSheet(); }));
       body.appendChild(row);
     } else if (s && s.status === "lobby") {
       body.appendChild(UI.el("h4", null, "Room code"));
@@ -256,13 +256,16 @@
     const nm = ($("net-name").value || "").trim().slice(0, 20) || "Player";
     lsSet(NAME_KEY, nm);
     const code = ($("net-code").value || "").trim().toUpperCase();
-    if (kind === "join" && code.length !== 5) { netMsg = "Room codes have 5 letters."; openSheet("Play a friend online", buildOnline); return; }
-    netBusy = true; netMsg = ""; openSheet("Play a friend online", buildOnline);
+    const mine = ++netTry;
+    netBusy = true; joining = kind === "join"; netMsg = ""; openSheet("Play a friend online", buildOnline);
     const r = kind === "create" ? await root.Net.create(nm) : await root.Net.join(code, nm);
-    netBusy = false;
-    if (!r.ok) netMsg = r.message || "That didn't work. Try again.";
+    if (mine !== netTry) return;   // called off meanwhile: callOff() has freed the form
+    netBusy = joining = false;
+    if (!r.ok && !r.left) netMsg = r.message || "That didn't work. Try again.";
     if ($("sheet-back") && !online()) openSheet("Play a friend online", buildOnline);
   }
+  /** Leaves a join that has no answer yet. */
+  function callOff() { netTry++; netBusy = joining = false; root.Net.leave(); }
   $("btn-online").addEventListener("click", async () => {
     if (!(await giveUpChal())) return;   // a regular saved game just waits on the menu
     if (chalOpen()) { Profile.abandon(); lsDel(SAVE_KEY); paintMe(); }
@@ -318,21 +321,27 @@
     head.appendChild(UI.el("h3", null, title));
     const x = UI.el("button", "icon-btn", "✕");
     x.setAttribute("aria-label", "Close");
-    x.addEventListener("click", closeSheet);
+    x.addEventListener("click", shutSheet);
     head.appendChild(x);
     sheet.appendChild(head);
     build(sheet);
     back.appendChild(sheet);
-    back.addEventListener("click", (e) => { if (e.target === back) closeSheet(); });
+    back.addEventListener("click", (e) => { if (e.target === back) shutSheet(); });
     document.body.appendChild(back);
     x.focus();
-    sheetDone = kept || (Profile ? Profile.backStep(closeSheet) : null);
+    sheetDone = kept || (Profile ? Profile.backStep(shutSheet) : null);
+  }
+  /** The player closes it (X, outside, Escape, the phone's Back): that also calls off a join in progress. */
+  function shutSheet() {
+    const s = root.Net && root.Net.snap;
+    if (joining && $("sheet-back") && $("sheet-back").querySelector(".sheet-body.net") && !(s && s.status === "lobby")) callOff();
+    closeSheet();
   }
   function closeSheet() {
     const b = $("sheet-back"); if (b) b.remove();
     const done = sheetDone; sheetDone = null; if (done) done();
   }
-  document.addEventListener("keydown", (e) => { if (e.key === "Escape" && $("sheet-back")) closeSheet(); });
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape" && $("sheet-back")) shutSheet(); });
 
   /** One on/off rule: a switch, with its one-line explanation behind a "?". */
   function ruleSwitch(body, id, label, explain, on, set) {

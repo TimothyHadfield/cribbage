@@ -44,8 +44,16 @@ export const FIREBASE_CONFIG = {
 // nothing. The security boundary is firestore.rules.
 
 const CDN = "https://www.gstatic.com/firebasejs/12.16.0/";
-const CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // no O/0, I/1
+const CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // no O/0, I/1 (old long codes, now only a fallback)
 const CODE_LEN = 5;
+// 2026-12-16 (Tim): room codes are 2-digit numbers, 10-99 (no leading zero to mix up),
+// unique per game while the room exists. Old 5-letter codes still join and resume.
+const SHORT_TRIES = 25;                 // after this many taken 2-digit codes, fall back to a long code
+// "Find players" board: the host's page re-posts its waiting room this often while it's
+// open, and the finder hides a room whose host hasn't re-posted in OPEN_STALE_MS (host gone).
+const OPEN_EVERY_MS = 3 * 60e3;
+const OPEN_STALE_MS = 7 * 60e3;
+const OPEN_TTL_MS = 3600e3;
 // Heartbeats are the biggest steady cost on the free quota (1 write + 1 read
 // per member each). The host beats often so a lost host is noticed fast; the
 // other players beat slowly, so a 3-4 player room costs no more than before.
@@ -67,8 +75,17 @@ export const HOLD_MS = 20000;           // watchers see a batched turn at most t
 const FRAME_BYTES = 600000;             // keep a batch well under Firestore's 1 MiB doc limit
 const ANSWER_MS = 8000;                 // a move the host hasn't answered in this long = the host may be gone
 const TICK_MS = 5000;
+// A host's save with no answer for this long = say so (looked at every TICK_MS, so after 15-20 s). A save is a few KB
+// (at most about 600 KB, 12 s at a slow 50 KB/s) and the library itself calls a connection dead after 10 s.
+const NO_ANSWER_MS = 15000;
+// Leaving never waits longer than this for the server; after that the goodbye is tried again while the page is open.
+const BYE_MS = 3000, BYE_AGAIN_MS = 10000, BYE_TRIES = 30;
+const JOIN_AGAIN_MS = 5000;             // a join the host couldn't save is tried again after this
 const NO_NET_MSG = "Online play couldn't load. Check your internet and try again.";
 const TTL_MS = 2 * 24 * 3600 * 1000;    // rules allow at most 3 days ahead
+// The host's page keeps its table on its own device at every step (online.host.<game>.<code>.<uid>), because the server's
+// can be HOLD_MS behind. Back without a usable copy: the version jumps by this much, past anything a friend has seen.
+const COPY = "online.host.", JUMP = 1000;
 const MAX_SEATS = 12;
 const NAME_MAX = 20;
 const STALE_MSG = "The table just changed. Check it and try again.";
@@ -82,6 +99,12 @@ function emitter() {
     count(ev) { return (fns[ev] || []).length; },
   };
 }
+// The goodbyes this page has said, by game, room and player: { c, made, off, p, left }. off = no longer wanted,
+// left = the leave() it belongs to.
+const byes = new Map();
+const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+/** true once p has settled, false if that takes longer than ms (p itself goes on). */
+const within = (p, ms) => Promise.race([p.then(() => true, () => true), pause(ms).then(() => false)]);
 const clone = (x) => (x === undefined ? undefined : JSON.parse(JSON.stringify(x)));
 const cleanName = (n) => String(n || "Player").trim().slice(0, NAME_MAX) || "Player";
 const store = {
@@ -112,6 +135,12 @@ function step(game, state, seat, action, rng) {
 const botCtx = (game, state, seat) => ({
   pub: game.publicView(state), mine: game.privateView(state, seat), state,
 });
+/** Optional game.skipBot(state, seat): leave this step to the people. Only heard while a person can act too, so
+ *  a table can't hang. kind(seat) = who sits there now. */
+const skipped = (game, state, seat, kind) => {
+  if (typeof game.skipBot !== "function" || !game.toAct(state).some((s) => kind(s) === "human")) return false;
+  try { return !!game.skipBot(state, seat); } catch (e) { return false; }
+};
 
 // ======================================================================
 // LOCAL ROOM — same events and shape as an online room, no network.
@@ -138,13 +167,14 @@ export function createLocal({ game, seats, options = {}, botDelayMs = 600, rng =
 
   function scheduleBots() {
     if (timer || closed || game.isOver(state)) return;
-    const bots = game.toAct(state).filter((s) => S[s].kind === "computer");
+    const kind = (s) => S[s].kind;
+    const bots = game.toAct(state).filter((s) => kind(s) === "computer" && !skipped(game, state, s, kind));
     if (!bots.length) return;
     timer = setTimeout(() => {
       timer = null;
       try {
         for (const b of bots) {
-          if (game.isOver(state) || !game.toAct(state).includes(b)) continue;
+          if (game.isOver(state) || !game.toAct(state).includes(b) || skipped(game, state, b, kind)) continue;
           state = step(game, state, b, game.bot(botCtx(game, state, b), b, rng), rng);
         }
       } catch (e) { ev.emit("error", e); return; }
@@ -199,6 +229,16 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
   let presence = {};       // uid -> millis
   let heartbeat = null, staleTimer = null, claimTimer = null;
   let lastError = null;
+  // 2026-11-19: a sync problem the players must see (a host write that failed, a listener the server
+  // refused, my cards not arriving). Cleared when the next write / update gets through.
+  let syncErr = null, retryTimer = null, holdT = null;
+  const problem = (e) => { syncErr = typeof e === "string" ? e : humanError(e); if (!hushed()) ev.emit("change", snapshot()); };
+  let hush = null;         // the code of the room leave() is leaving: no more pictures of it ("closed" and "left" are still said)
+  const hushed = () => !!code && code === hush;
+  // Before a wait: const still = here(); after it still() says whether this page is in that same room, and not leaving it.
+  let visit = 0;           // goes up each time the page lets go of a room
+  const here = () => { const v = visit; return () => v === visit && !hushed(); };
+  const AWAY = { ok: true, left: true };   // act()'s answer when the player left meanwhile: nothing to show (games show the message of any "no")
   let skew = 0;            // server clock minus ours (ms), learned from our own heartbeat
   let beatSentAt = 0, lastBeat = 0, lastTick = 0;
   let backAt = 0;          // when this page last came back (visible again, or woke from sleep)
@@ -276,9 +316,10 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
     hostDoc: () => F.doc(db, "games", gameId, "rooms", code, "host", "state"),
     actions: () => F.collection(db, "games", gameId, "rooms", code, "actions"),
     presence: () => F.collection(db, "games", gameId, "rooms", code, "presence"),
-    pres: (uid) => F.doc(db, "games", gameId, "rooms", code, "presence", uid),
+    pres: (uid, c = code) => F.doc(db, "games", gameId, "rooms", c, "presence", uid),
     joins: () => F.collection(db, "games", gameId, "rooms", code, "joins"),
-    join: (uid) => F.doc(db, "games", gameId, "rooms", code, "joins", uid),
+    join: (uid, c = code) => F.doc(db, "games", gameId, "rooms", c, "joins", uid),
+    open: (c) => F.doc(db, "games", gameId, "open", c),
   };
   const expireAt = () => F.Timestamp.fromMillis(Date.now() + TTL_MS);
   const seenAt = (uid) => Math.max(presence[uid] || 0, actSeen[uid] || 0);
@@ -301,7 +342,14 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
   const ownName = (s) => (s && (s.was || s.name)) || "";
   // A player's seat with this name: theirs, or a computer playing it for them.
   const ownsName = (s, nm) => !!s && (s.kind === "human" || isAuto(s)) && ownName(s) === nm;
+  // 2026-12-30: a rated game between friends never gets a computer in an away player's seat. Local to this
+  // page (no write): both players' pages set it, so it also holds after a host takeover.
+  let noTakeover = false;
+  // Codes 10-99 are used again and again; code + the room's creation time names one game for good.
+  const madeAt = () => (room ? tsMillis(room.createdAt) : 0);
+  const matchId = () => (madeAt() ? gameId + "_" + code + "_" + madeAt() : "");
   const timeoutMs = () => {
+    if (noTakeover) return 0;
     const o = room && room.options && room.options.turnTimeoutSec;
     return typeof o === "number" && o >= 0 ? o * 1000 : turnTimeoutMs;
   };
@@ -339,12 +387,12 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
     if (vw.over) status = "finished";
     else if (replay || (vw === progress && status === "finished")) status = "playing";
     // Friends no longer hear each other's heartbeats (quota): only the host's and their own.
-    const knows = (uid) => actingHost || uid === room.hostUid || uid === me;
+    const knows = (uid) => !uid || actingHost || uid === room.hostUid || uid === me;
     return {
-      mode: "online", code, status,
+      mode: "online", code, status, createdAt: madeAt(), matchId: matchId(),
       seats: room.seats.map((s) => ({ kind: s.kind, name: s.name, online: s.kind === "computer" || (s.kind === "human" && (uid0(s.uid) === me || (knows(s.uid) ? isOnline(s.uid) || (s.uid === room.hostUid && hostHere()) : true))), isHost: s.uid === room.hostUid && !!s.uid, open: !!s.open, auto: isAuto(s) })),
       mySeat: seat, isHost,
-      hostAway: room.hostUid !== me && !hostHere(),
+      hostAway: !gone && room.hostUid !== me && !hostHere(),
       options: room.options || {},
       // parsed fresh each time (a screen may edit what it's given)
       pub: parse(vw.pj), mine: seat >= 0 ? (vw === hostView ? parse(vw.mj) : mine) : null,
@@ -352,13 +400,31 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
       autoPlay: myAuto(),
       seatRequests: isHost ? requests.map(({ uid, name, seat: s, seatName }) => ({ uid, name, seat: s, seatName })) : [],
       v: vw.v != null ? vw.v : room.v, error: lastError,
+      problem: syncErr || (globalThis.navigator && navigator.onLine === false ? "No internet connection." : null),
     };
   }
   const uid0 = (u) => u || "-";
+  // My private doc hasn't caught up with the room for 6 s: read it directly; if that fails, say so.
+  function holdCheck() {
+    if (holdT) return;
+    holdT = setTimeout(async () => {
+      holdT = null;
+      if (actingHost || !room || !code || !(room.hv && room.hv[me] > myHandV)) return;
+      const still = here();
+      try {
+        const d = await F.getDoc(P.hand(me));
+        if (!still()) return;
+        if (d.exists()) { const h = d.data(); try { mine = JSON.parse(h.json); } catch (e) { mine = null; } myHandV = Math.max(myHandV, h.v); }
+        if (room && room.hv && room.hv[me] > myHandV) { problem("Your game didn't load from your friend's device. Check both connections."); holdCheck(); }
+        else { syncErr = null; changed(); }
+      } catch (e) { if (still()) { problem(e); holdCheck(); } }
+    }, 6000);
+  }
   // Hold the event until my private doc has caught up with the room version,
   // so a UI never shows the new table with the old hand.
   const changed = () => {
-    if (!actingHost && room && room.hv && room.hv[me] > myHandV && room.uids.includes(me)) return;
+    if (hushed()) return;
+    if (!actingHost && room && room.hv && room.hv[me] > myHandV && room.uids.includes(me)) { holdCheck(); return; }
     ev.emit("change", snapshot());
   };
 
@@ -399,7 +465,7 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
     if (!force && Date.now() - (store.get(KEY) || 0) < 6 * 3600e3) return 0;
     store.set(KEY, Date.now());
     let n = 0;
-    for (const g of ["rooms", "hands", "host", "actions", "presence", "joins"]) {
+    for (const g of ["rooms", "hands", "host", "actions", "presence", "joins", "open"]) {
       try {
         const snap = await F.getDocs(F.query(F.collectionGroup(db, g), F.where("expireAt", "<", F.Timestamp.fromMillis(Date.now() - 600e3)), F.limit(per)));
         for (const d of snap.docs) { try { await F.deleteDoc(d.ref); n++; } catch (e) {} }
@@ -410,6 +476,7 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
 
   // ------------------------------------------------------------ rooms
   async function createRoom({ name, seats = ["human", "empty"], options = {} } = {}) {
+    turn++; latest = null;
     try { await ready(); } catch (e) { return fail(e); }
     await detach();
     const S = normSeats(seats);
@@ -418,11 +485,16 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
     if (hostSeat < 0) { hostSeat = 0; S[0].kind = "human"; }
     S[hostSeat] = { kind: "human", name: cleanName(name), uid: me };
     for (let i = 0; i < S.length; i++) if (i !== hostSeat && S[i].kind === "human") S[i] = { kind: "empty", name: "", uid: "" };
-    for (let attempt = 0; attempt < 8; attempt++) {
-      const c = newCode();
+    const tried = new Set();
+    for (let attempt = 0; attempt < SHORT_TRIES + 5; attempt++) {
+      const c = attempt < SHORT_TRIES ? newCode(tried) : longCode();
+      if (!c) continue;
       try {
+        // A 2-digit code may still be held by a room of this game (open, playing,
+        // or finished and not yet cleaned up, even one of our own): look first.
+        if (c.length === 2 && (await F.getDoc(P.room(c))).exists()) continue;
         // One plain write (no transaction: that was a read + a commit, slow under
-        // load). If the code is already someone's room the rules refuse it as an
+        // load). If someone took the code a moment ago the rules refuse it as an
         // update by a non-host, and we try another code.
         await F.setDoc(P.room(c), {
           gameId, hostUid: me, uids: [me], seats: S, seatUids: S.map((s) => s.uid),
@@ -440,14 +512,36 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
     return fail(new Error("Couldn't make a room code. Try again."));
   }
 
-  async function joinRoom(c, name) {
-    try { await ready(); } catch (e) { return fail(e); }
-    c = String(c || "").trim().toUpperCase();
+  let turn = 0;                 // goes up with every join, new room and leave
+  let asked = null;             // { name, p }: my ask to join that has no answer yet; p = the write of it
+  let endAsk = null;            // ends the wait for the host, quietly
+  let latest = null;            // the newest join's promise; none after a leave or a new room
+
+  /** made (optional): the room's createdAt from an invite link, so an old link never enters a new room with the same code.
+   *  Left before the host answered: { ok: false, message: "", left: true }, nothing to show. Asked again meanwhile (a second
+   *  tap): the first ask gets the answer of the second. */
+  function joinRoom(c, name, o) { return (latest = join(c, name, o)); }
+  async function join(c, name, { made = 0 } = {}) {
+    const my = ++turn, dropped = () => turn !== my;
+    const quiet = () => (dropped() && latest) || { ok: false, message: "", left: true }, no = (e) => (dropped() ? quiet() : fail(e));
+    try { await ready(); } catch (e) { return no(e); }
+    if (dropped()) return quiet();
+    c = String(c || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+    if (!c) return fail(new Error("Type the room code first."));
+    const said = await stopBye(c);
+    if (dropped()) return quiet();
     await detach();
     let snap;
-    try { snap = await F.getDoc(P.room(c)); } catch (e) { return fail(e); }
+    try {
+      if (said) await takeBackBye(c);
+      snap = await F.getDoc(P.room(c));
+      // Still listed, but a goodbye from before a reload may be waiting for a host who is away: take it back, look again.
+      if (!said && snap.exists() && snap.data().uids.includes(me) && await takeBackBye(c)) snap = await F.getDoc(P.room(c));
+    } catch (e) { return no(e); }
+    if (dropped()) return quiet();
     if (!snap.exists()) return fail(new Error("No room with that code."));
     const r = snap.data();
+    if (made && tsMillis(r.createdAt) !== made) return fail(new Error("That invite is for an old room."));
     code = c;
     // Our own login: straight back in (and back into our seat if a computer took it).
     if (r.uids.includes(me)) { backAt = Date.now(); await attach(c); return { ok: true, code: c, seat: r.seatUids.indexOf(me) }; }
@@ -461,9 +555,12 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
     if (!hasRoom) { code = null; return fail(new Error(r.status === "lobby" ? "That room is full." : "That game has already started.")); }
     const needsOk = !!(named && named.uid && !named.open);
     const TAKEN = "That seat belongs to someone else, ask the host.";
+    const note = P.join(me);     // (this page may be out of the room, without a code, by the time it's used)
     try {
-      await F.setDoc(P.join(me), { name: nm, leave: false, at: F.serverTimestamp(), expireAt: expireAt() });
-    } catch (e) { code = null; return fail(e); }
+      asked = { name: nm, p: F.setDoc(note, { name: nm, leave: false, at: F.serverTimestamp(), expireAt: expireAt() }) };
+      await asked.p;
+    } catch (e) { if (dropped()) return quiet(); asked = null; code = null; return fail(e); }
+    if (dropped()) return quiet();                               // (leave() takes the note back)
     joinPending = true;
     askingHost = needsOk;
     await attach(c);
@@ -471,14 +568,19 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
     return await new Promise((resolve) => {
       let seenNote = false;
       let over = false;
-      const stop = () => { over = true; clearTimeout(t); clearInterval(poll); off(); unsubNote(); joinPending = false; askingHost = false; };
+      const stop = () => { over = true; clearTimeout(t); clearInterval(poll); off(); unsubNote(); joinPending = false; askingHost = false; asked = null; endAsk = null; };
+      endAsk = () => { stop(); resolve(quiet()); };
       // Belt and braces while the host decides: if the note-deleted event is
       // ever missed, notice the answer anyway (1 read per 5 s, only while asking).
       const NO = needsOk ? TAKEN : "No free seat in that room.";
       const poll = needsOk ? setInterval(() => {
-        F.getDoc(P.join(me)).then((d) => { if (!d.exists() && seenNote) noteGone(); }).catch(() => {});
+        F.getDoc(note).then((d) => { if (!d.exists() && seenNote) noteGone(); }).catch(() => {});
       }, 5000) : null;
-      const refuse = async (msg) => { if (over) return; stop(); await detach(); resolve(fail(new Error(msg))); };
+      const refuse = async (msg) => {
+        if (over) return;
+        if (code !== c) { endAsk(); return; }   // in another room: nothing to say
+        stop(); await detach(); resolve(fail(new Error(msg)));
+      };
       // The host deletes the note once it has decided. Ask the server whether
       // we were seated (the room listener can lag on a slow device), then say no.
       let checking = false;
@@ -495,31 +597,34 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
         }, 1000);
       };
       const t = setTimeout(() => {
-        F.deleteDoc(P.join(me)).catch(() => {});
+        if (code === c) F.deleteDoc(note).catch(() => {});
         refuse(needsOk ? "The host didn't answer. " + TAKEN : "The host didn't answer. Are they still there?");
       }, needsOk ? 120000 : 20000);
       const off = ev.on("change", (s) => {
         if (!over && s.mySeat >= 0) { stop(); resolve({ ok: true, code: c, seat: s.mySeat }); }
       });
-      const unsubNote = F.onSnapshot(P.join(me), (d) => {
+      const unsubNote = F.onSnapshot(note, (d) => {
         if (d.exists()) { seenNote = true; return; }
         if (seenNote) noteGone();
       }, () => {});
     });
   }
 
-  /** Re-enter the last room after a reload. Resolves true if back in. */
+  /** Re-enter the last room after a reload. Resolves true if back in. The room is only forgotten when the server says
+   *  it's gone, closed or no longer ours: with no internet the answer is false and the next try can still work. */
   async function resume() {
-    const saved = store.get(RESUME_KEY);
+    let saved = store.get(RESUME_KEY);
     if (!saved || !saved.code) return false;
     try {
       await ready();
+      const b = byes.get(byeKey(saved.code));
+      if (b && b.left) { await b.left; saved = store.get(RESUME_KEY); if (!saved || !saved.code) return false; }   // leaving it right now
       const snap = await F.getDoc(P.room(saved.code));
-      if (!snap.exists() || !snap.data().uids.includes(me) || snap.data().status === "closed") { store.del(RESUME_KEY); return false; }
+      if (!snap.exists() || !snap.data().uids.includes(me) || snap.data().status === "closed") { store.del(RESUME_KEY); dropCopy(saved.code); return false; }
       backAt = Date.now();
       await attach(saved.code);
       return true;
-    } catch (e) { store.del(RESUME_KEY); return false; }
+    } catch (e) { return false; }
   }
 
   // ------------------------------------------------------------ listeners
@@ -528,25 +633,29 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
     lastError = null;
     const unsubRoom = F.onSnapshot(P.room(c), (snap) => {
       relistens = 0;
-      if (!snap.exists()) { room = null; mine = null; store.del(RESUME_KEY); stopTimers(); stopHost(); ev.emit("change", { mode: "online", status: "closed", code }); return; }
+      if (leavingCode === c) return;   // our own goodbye: leave() finishes the job
+      if (!snap.exists() && !(snap.metadata && snap.metadata.fromCache)) dropCopy(c);   // (really gone, not just out of reach)
+      if (!snap.exists() && room && room.status === "finished" && !closing && c === code) { roomGone(); return; }
+      if (!snap.exists()) { room = null; mine = null; store.del(RESUME_KEY); stopTimers(); stopHost(); ev.emit("change", { mode: "online", status: "closed", code: c }); if (code === c && !room && !closing && !joinPending) detach(); return; }   // stop listening: strangers may get this code next
       const wasMember = room && room.uids.includes(me);
       room = snap.data();
+      if (actingHost && room.hostUid === me) room = Object.assign({}, room, kept);   // seats the server hasn't got yet
       const member = room.uids.includes(me);
       if (member) {
         store.set(RESUME_KEY, { code: c });
         if (!wasMember) { listenMember(); startHeartbeat(); }
       } else if (wasMember) {
         // removed from the room
-        store.del(RESUME_KEY); stopTimers(); room = null; mine = null;
+        dropCopy(c); store.del(RESUME_KEY); stopTimers(); room = null; mine = null;
         ev.emit("change", { mode: "online", status: "left", code });
         detach();
         return;
       }
       if (room.hostUid === me && !actingHost) { stopReplay(); becomeHost(); }
-      else if (room.hostUid !== me && actingHost) stopHost();
+      else if (room.hostUid !== me) { dropCopy(c); if (actingHost) stopHost(); }
       if (member) listenPresence();
       roomArrived();
-      if (actingHost) scheduleBots();
+      if (actingHost) { scheduleBots(); boardCheck(); }
       autoChanged();
       changed();
     }, (e) => roomListenError(c, e));
@@ -554,11 +663,27 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
     subs.push(unsubRoom);
   }
 
+  // The host deleted a room whose game was over (an older online.js, or nobody seemed to be here): the result
+  // stays on this screen as it is, only without anyone else in the room.
+  let gone = false;
+  function roomGone() {
+    gone = true;
+    store.del(RESUME_KEY); stopTimers(); stopPresence(); stopHost(); watchTaps(false);
+    for (const u of subs) { try { u(); } catch (e) {} }
+    subs = []; memberSubs = false;
+    clearTimeout(holdT); holdT = null; clearTimeout(retryTimer); retryTimer = null; syncErr = null;
+    const seats = room.seats.map((s) => (s.uid && s.uid !== me ? Object.assign({}, s, { uid: "" }) : s));
+    room = Object.assign({}, room, { seats, seatUids: seats.map((s) => s.uid), uids: [me], hostUid: "-", hv: {} });
+    changed();
+  }
+
   // A listener can be refused for a moment around a reload (stale login token,
   // a dropped channel). If the server still lists us, quietly listen again.
   let relistens = 0;
   async function roomListenError(c, e) {
-    if (denied(e) && code === c && relistens < 3 && await stillMember()) {
+    const still = here(), member = denied(e) && code === c && relistens < 3 && await stillMember();
+    if (!still()) return;
+    if (member) {
       relistens++;
       setTimeout(() => {
         if (code !== c) return;
@@ -568,6 +693,7 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
       return;
     }
     fail(e);
+    problem("Lost the connection to the room. " + humanError(e));
   }
 
   let memberSubs = false;
@@ -575,10 +701,11 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
     if (memberSubs) return;
     memberSubs = true;
     subs.push(F.onSnapshot(P.hand(me), (d) => {
-      if (!d.exists()) { mine = null; changed(); return; }
+      if (!d.exists()) { if (room && room.status === "finished") return; mine = null; changed(); return; }   // over: the host is clearing up, my cards stay on the result
       const h = d.data();
       try { mine = JSON.parse(h.json); } catch (e) { mine = null; }
       myHandV = h.v;
+      if (syncErr && !actingHost) syncErr = null;
       // v2: the host answered my move in my private doc (the room is written later).
       if (typeof h.pub === "string" && room && h.v > (room.v || 0)) {
         progress = { v: h.v, pj: h.pub, toAct: h.toAct || [] };
@@ -587,7 +714,7 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
         if (replay) stopReplay();
       }
       changed();
-    }, () => {}));
+    }, (e) => problem(e)));
     listenPresence();
     lastTick = Date.now();
     staleTimer = setInterval(() => {
@@ -595,7 +722,7 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
       if (Date.now() - lastTick > TICK_MS * 4) cameBack();
       lastTick = Date.now();
       checkHost();
-      if (actingHost) idleCheck();
+      if (actingHost) { idleCheck(); checkAnswers(); }
       // Redraw only when someone's online dot (or the host-away flag) flipped.
       const s = snapshot();
       const sig = JSON.stringify([s.seats && s.seats.map((x) => x.online), s.hostAway]);
@@ -660,18 +787,78 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
       const every = actingHost && hostBusy(viewToAct()) ? HOST_HEARTBEAT_MS : HEARTBEAT_MS;
       const last = Math.max(lastBeat, actingHost ? lastFlushAt : lastActAt);
       if (Date.now() - last >= every - 500) beat();
+      boardCheck();
     }, TICK_MS);
     if (globalThis.document) document.addEventListener("visibilitychange", onVisible);
   }
   function onVisible() {
-    if (document.visibilityState === "visible" && code && me && room) { beat(); cameBack(); }
+    if (document.visibilityState === "visible" && code && me && room) { beat(); cameBack(); boardCheck(true); }
     // Phone locked / tab hidden: send any batched moves now, the page may not come back.
     else if (document.visibilityState === "hidden" && actingHost && frames.length) flush();
+  }
+
+  // ------------------------------------------------------------ "Find players" board (2026-12-16)
+  // While the room is in the lobby, its host posts a small notice at games/{gameId}/open/{code}
+  // (host name, seats, free seats, times; nothing else), so others can find it without a code.
+  // Re-posted when the seats change and every few minutes while the host's page is open;
+  // taken down when the game starts or the room closes. A host who vanished simply stops
+  // re-posting, and finders hide notices older than OPEN_STALE_MS.
+  let boardSig = "", boardAt = 0, boardPosted = null, boardBusy = false;
+  function boardCheck(force) {
+    if (!actingHost || !room || !code || closing || boardBusy) return;
+    if (room.status !== "lobby") { boardDrop(); return; }
+    if (globalThis.document && document.visibilityState === "hidden") return;
+    const hs = room.seats[mySeat()] || {};
+    const free = room.seats.filter((s) => s.kind === "empty").length;
+    const sig = [code, hs.name, room.seats.length, free].join("|");
+    if (!force && sig === boardSig && Date.now() - boardAt < OPEN_EVERY_MS) return;
+    boardBusy = true; boardSig = sig; boardAt = Date.now();
+    const c = code;
+    const made = room.createdAt && room.createdAt.toMillis ? room.createdAt : F.Timestamp.now();
+    F.setDoc(P.open(c), { name: cleanName(hs.name), seats: room.seats.length, free, createdAt: made, at: F.serverTimestamp(), expireAt: F.Timestamp.fromMillis(Date.now() + OPEN_TTL_MS) })
+      .then(() => { boardPosted = c; })
+      .catch(() => { boardSig = ""; boardAt = Date.now(); })     // e.g. the game just started: try again later
+      .finally(() => { boardBusy = false; if (room && code === c && room.status === "lobby" && boardSig) boardCheck(); else if (room && room.status !== "lobby") boardDrop(); });
+  }
+  function boardDrop() {
+    if (!boardPosted) return Promise.resolve();
+    const c = boardPosted;
+    boardPosted = null; boardSig = "";
+    return F.deleteDoc(P.open(c)).catch(() => {});
+  }
+
+  /**
+   * Watch this game's waiting rooms (for a "Find players" list). cb gets
+   * { rooms: [{ code, name, seats, free, createdAt, at }], error } — newest first, only rooms
+   * with a free seat whose host is still there. Returns a stop function. ~1 read per notice change.
+   */
+  function watchOpen(cb) {
+    let stopped = false, unsub = null, raw = null;
+    const emit = () => {
+      if (stopped || !raw) return;
+      const t = Date.now();
+      const rooms = raw.filter((r) => r.free > 0 && r.at && t - r.at < OPEN_STALE_MS && r.code !== code)
+        .sort((a, b) => b.createdAt - a.createdAt);
+      try { cb({ rooms, error: null }); } catch (e) { console.error(e); }
+    };
+    const tick = setInterval(emit, 20000);
+    (async () => {
+      try { await ready(); } catch (e) { if (!stopped) cb({ rooms: [], error: humanError(e) }); return; }
+      if (stopped) return;
+      const q = F.query(F.collection(db, "games", gameId, "open"), F.orderBy("at", "desc"), F.limit(30));
+      unsub = F.onSnapshot(q, (snap) => {
+        raw = snap.docs.map((d) => { const x = d.data(); return { code: d.id, name: String(x.name || "Player"), seats: x.seats | 0, free: x.free | 0, createdAt: tsMillis(x.createdAt), at: tsMillis(x.at) }; });
+        emit();
+      }, (e) => { if (!stopped) cb({ rooms: [], error: humanError(e) }); });
+      if (stopped) unsub();
+    })();
+    return () => { stopped = true; clearInterval(tick); if (unsub) { try { unsub(); } catch (e) {} } };
   }
 
   /** This page is back (visible again, reloaded, or woke up): if a computer took our seat, take it back. */
   function cameBack() {
     backAt = Date.now();
+    freshChance();
     if (room && myAuto()) reclaim();
   }
 
@@ -685,6 +872,7 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
     if (!room || !myAuto()) return { ok: true };
     if (Date.now() - reclaimAt < 4000) return { ok: true };   // one ask at a time
     reclaimAt = Date.now();
+    const still = here();
     try {
       const i = mySeat();
       if (actingHost) {
@@ -698,7 +886,7 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
         await F.setDoc(P.join(me), { name: cleanName(ownName(room.seats[i])), leave: false, at: F.serverTimestamp(), expireAt: expireAt() });
       }
       return { ok: true };
-    } catch (e) { return fail(e); }
+    } catch (e) { return still() ? fail(e) : AWAY; }
   }
   /** After each room update: just came back and a computer has my seat → ask for it; watch taps while it does. */
   function autoChanged() {
@@ -744,49 +932,108 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
   }
 
   // ------------------------------------------------------------ host side
+  // 2026-12-31: a host whose page went away within HOLD_MS of a friend's move came back to the server's older table: the
+  // moves were lost and both players waited for each other for 45 s. Now every step is also kept on the host's device.
+  // Each save of the table carries a key of its own (host/state.k); the copy knows the keys that may be on the server (the
+  // last save that was answered, and all since: one can land although its answer never came). A server table with any other
+  // key was saved by somebody else, or by another tab: then the copy is older play and is thrown away. Version numbers
+  // can't tell that: two hosts can both write version 8.
+  let sentKeys = [];       // host: the last save that was answered, and all since
+  // The moves already played, per player: { t: server time of the newest, ids: the last 20 }. It goes with the table, both in
+  // host/state and in the copy, so a move whose note is still there (or turns up again) is never played twice.
+  let acts = {};
+  const copyKey = (c) => COPY + [gameId, c, me].join(".");
+  const dropCopy = (c) => store.del(copyKey(c));
+  function keepCopy() {
+    if (!hostState || !room || !madeAt() || closing) return;
+    try { globalThis.localStorage.setItem(copyKey(code), JSON.stringify({ at: Date.now(), made: madeAt(), ver, keys: sentKeys, acts, s: hostState })); }
+    catch (e) { dropCopy(code); }        // full or blocked: no copy is better than an older one
+  }
+  /** My own copy, if it goes on from d (what the server has in host/state). */
+  function ownCopy(d) {
+    const c = store.get(copyKey(code));
+    try {
+      if (!c || !d.k || c.made !== madeAt() || !c.keys.includes(d.k) || !Number.isSafeInteger(c.ver) || c.ver < d.v || !c.s || typeof c.acts !== "object") return null;
+      game.isOver(c.s); game.toAct(c.s); game.publicView(c.s);      // a broken one throws
+      if (mySeat() >= 0) game.privateView(c.s, mySeat());
+      return c;
+    } catch (e) { return null; }
+  }
+  /** The table a new host starts from. */
+  function takeTable(d) {
+    const c = ownCopy(d);
+    hostState = c ? c.s : JSON.parse(d.s);
+    acts = (c ? c.acts : d.acts) || {};
+    sentKeys = c ? c.keys : d.k ? [d.k] : [];
+    ver = Math.max(ver, d.v || 0, c ? c.ver : 0);
+    if (!c) dropCopy(code);
+    // With a copy too: the browser writes it to the disk late, so after a crash it can be a few moves behind what a friend saw.
+    if (room.status === "playing") ver += JUMP - 1;                 // (stepped() adds the one)
+  }
+  /** Copies of rooms nobody came back to. */
+  function sweepCopies() {
+    try {
+      const ls = globalThis.localStorage;
+      for (let i = ls.length - 1; i >= 0; i--) {
+        const k = ls.key(i);
+        if (k && k.startsWith(COPY)) { const c = store.get(k); if (!c || !(Date.now() - c.at < TTL_MS)) store.del(k); }
+      }
+    } catch (e) {}
+  }
+  const played = (by, id, at) => { const a = acts[by]; return !!a && (a.ids.includes(id) || (at > 0 && at < a.t - 5000)); };   // (5 s: two tabs of one player)
+  const notePlayed = (by, id, at) => { const a = acts[by] || { t: 0, ids: [] }; acts = Object.assign({}, acts, { [by]: { t: Math.max(a.t, at), ids: a.ids.concat(id).slice(-20) } }); };
+
   async function becomeHost() {
     actingHost = true;
     lastHand = {};
-    frames = []; seenV = {}; hv = {}; ver = room.v || 0; flushedToAct = (room.toAct || []).slice(); hostView = null;
+    dropKept(); frames = []; seenV = {}; hv = {}; ver = room.v || 0; flushedToAct = (room.toAct || []).slice(); hostView = null;
+    sentKeys = []; acts = {}; sweepCopies();
     progress = null;
     listenPresence();
     for (const k of Object.keys(waitSince)) delete waitSince[k];
     if (heartbeat && Date.now() - lastBeat > 5000) beat();   // a new host's last beat may be 60 s old: refresh it now
+    if (room.status !== "playing") dropCopy(code);           // not begun, or over and saved: nothing to bring back
     if (room.status !== "lobby" && !hostState) {
+      const run = hostRun;
       // A move tapped while the table loads waits for it (act awaits hostLoad).
       // (3 tries: a dropped read must not leave the new host without a table.)
       hostLoad = (async () => {
-        for (let i = 0; i < 3 && actingHost && !hostState; i++) {
-          try { const s = await F.getDoc(P.hostDoc()); if (s.exists() && actingHost) hostState = JSON.parse(s.data().s); return; }
-          catch (e) { if (i === 2) fail(e); else await new Promise((r) => setTimeout(r, 1000)); }
+        for (let i = 0; i < 3 && run === hostRun && !hostState; i++) {
+          try { const s = await F.getDoc(P.hostDoc()); if (s.exists() && run === hostRun) takeTable(s.data()); return; }
+          catch (e) { if (run !== hostRun) return; if (i === 2) fail(e); else await new Promise((r) => setTimeout(r, 1000)); }
         }
       })();
       await hostLoad;
+      if (run !== hostRun) return;
     }
     hostSubs.push(F.onSnapshot(P.joins(), (snap) => { joinsSnap = snap; processJoins(); }, () => {}));
-    hostSubs.push(F.onSnapshot(P.actions(), (snap) => { processActions(snap); }, () => {}));
+    hostSubs.push(F.onSnapshot(P.actions(), (snap) => { processActions(snap); }, (e) => problem(e)));
     // A migrated host re-publishes so every hand doc is current again.
     if (hostState && room.status === "playing") { stepped(); flush().then(scheduleBots); }
     else scheduleBots();
     changed();
   }
+  let hostRun = 0;          // goes up each time this page stops hosting: what an older write brings back is then ignored
   function stopHost() {
     const was = actingHost;
+    hostRun++; clearTimeout(joinTimer); joinTimer = null; joinSaid = false;
     for (const u of hostSubs) { try { u(); } catch (e) {} }
     hostSubs = []; actingHost = false; hostState = null; joinsSnap = null; hostView = null;
     clearTimeout(botTimer); botTimer = null;
-    clearTimeout(holdTimer); holdTimer = null; frames = [];
+    clearTimeout(holdTimer); holdTimer = null; frames = []; saveFails = 0; saveSaid = false; dropKept();
+    unanswered = new Set(); if (noAnswer) { noAnswer = false; syncErr = null; }
     if (was && room) { roomSeen = true; shownV = room.v || 0; listenPresence(); }
     handled.clear();          // a later spell as host re-reads any notes still waiting
     if (requests.length) { requests = []; renderPrompt(); }
   }
 
-  let joinsSnap = null, joinsBusy = false, joinsRerun = false;
+  let joinsSnap = null, joinsBusy = false, joinsRerun = false, joinTimer = null, joinSaid = false;
   const handled = new Set();
   async function processJoins() {
     if (!actingHost || !joinsSnap || !room) return;
     if (joinsBusy) { joinsRerun = true; return; }
     joinsBusy = true;
+    const run = hostRun;
     try {
       // A joiner who gave up (deleted their note) is no longer asking.
       const live = new Set(joinsSnap.docs.map((d) => d.id));
@@ -801,7 +1048,10 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
         let uids = room.uids.slice();
         if (j.leave) {
           const i = room.seatUids.indexOf(uid);
-          if (i >= 0) seats[i] = room.status === "lobby" ? { kind: "empty", name: "", uid: "" } : { kind: "computer", name: ownName(seats[i]) + " (computer)", uid: "" };
+          // The game is over: nobody plays the seat any more, so the result keeps the name of whoever finished it.
+          if (i >= 0) seats[i] = room.status === "lobby" ? { kind: "empty", name: "", uid: "" }
+            : room.status === "finished" ? Object.assign({}, seats[i], { uid: "" })
+            : { kind: "computer", name: ownName(seats[i]) + " (computer)", uid: "" };
           uids = uids.filter((u) => u !== uid);
         } else if (uids.includes(uid)) {
           // A member whose seat a computer is playing asks for it back.
@@ -823,8 +1073,19 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
           }
           if (i >= 0) uids = giveSeat(seats, uids, i, uid, j.name);
         }
-        await saveSeats(seats, uids);
+        try { await saveSeats(seats, uids); }
+        catch (e) {
+          // Not saved: the note is still there, so do it again soon (said once, not at every try).
+          if (run !== hostRun) return;
+          handled.delete(key);
+          clearTimeout(joinTimer); joinTimer = setTimeout(() => { joinTimer = null; processJoins(); }, JOIN_AGAIN_MS);
+          if (!joinSaid) { joinSaid = true; fail(e); }
+          return;
+        }
+        if (run !== hostRun) return;
+        joinSaid = false;
         await F.deleteDoc(d.ref).catch(() => {});
+        if (run !== hostRun) return;
       }
     } catch (e) { fail(e); }
     finally {
@@ -851,9 +1112,38 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
       room = Object.assign({}, room, upd);
       await flush(upd);
     } else {
-      await F.updateDoc(P.room(code), Object.assign({ updatedAt: F.serverTimestamp(), expireAt: expireAt() }, upd));
-      room = Object.assign({}, room, upd);
+      const run = hostRun;
+      await writeSeats(upd);
+      if (run === hostRun) room = Object.assign({}, room, upd);
     }
+  }
+  /** Write the seats by themselves. They include whatever was kept (below), so once saved nothing older may follow. */
+  async function writeSeats(upd) {
+    const was = kept, mine = kept.seats ? (kept = Object.assign({}, kept, upd)) : kept;
+    try { await saving(F.updateDoc(P.room(code), Object.assign({ updatedAt: F.serverTimestamp(), expireAt: expireAt() }, upd))); }
+    catch (e) { if (kept === mine) kept = was; throw e; }
+    if (kept === mine) dropKept();
+  }
+
+  // 2026-12-30: seat changes the server hasn't got yet. A refused flush() used to lose them: the retry sent the table
+  // without them and the old seats came back. They now go with every flush until one gets through (newer ones win), and
+  // are dropped as soon as this page stops hosting the room. A flush that is under way when a newer change comes
+  // doesn't clear that one: `kept` is a new object for each change.
+  let kept = {};           // {seats, seatUids, uids}, or empty
+  const lent = {};         // seat -> uid: given to a computer because its player was away, not saved yet
+  function dropKept() { kept = {}; for (const i of Object.keys(lent)) delete lent[i]; }
+  /** Their player came back before that was ever saved: nobody else saw a computer there, so the seat stays theirs. */
+  function takeBackLent() {
+    let seats = null;
+    for (const i of Object.keys(lent)) {
+      const s = room.seats[i];
+      if (!isAuto(s) || s.uid !== lent[i]) { delete lent[i]; continue; }
+      if (!isOnline(s.uid)) continue;
+      seats = seats || clone(room.seats);
+      seats[i] = { kind: "human", name: ownName(s), uid: s.uid };
+      delete lent[i]; delete waitSince[i];
+    }
+    if (seats) kept = Object.assign({}, kept, { seats, seatUids: seats.map((s) => s.uid) });
   }
 
   // ------------------------------------------------------------ seat requests (host)
@@ -934,6 +1224,7 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
     if (!actingHost) return;
     if (processing) { rerun = true; return; }
     processing = true;
+    const run = hostRun;
     try {
       if (!hostState) return;
       const docs = snap.docs.slice().sort((a, b) => tsMillis(a.data().at) - tsMillis(b.data().at));
@@ -942,8 +1233,10 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
       const actors = new Set();
       for (const d of docs) {
         const x = d.data();
-        if (x.by && tsMillis(x.at)) actSeen[x.by] = Math.max(actSeen[x.by] || 0, tsMillis(x.at));
-        if (room.seatUids[x.seat] === x.by) {
+        const at = tsMillis(x.at), again = played(x.by, d.id, at);
+        if (x.by && at) actSeen[x.by] = Math.max(actSeen[x.by] || 0, at);
+        if (!again) notePlayed(x.by, d.id, at);
+        if (!again && room.seatUids[x.seat] === x.by) {
           try {
             hostState = step(game, hostState, x.seat, x.a, rng); moved = true;
             stepped(); actors.add(x.by);
@@ -955,9 +1248,10 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
               extra = { seats, seatUids: seats.map((s) => s.uid) };
               room = Object.assign({}, room, extra);
             }
-          } catch (e) { /* illegal move: dropped, the game carries on */ }
+          } catch (e) { if (room.status === "playing") keepCopy(); /* illegal move: dropped, the game carries on */ }
         }
         await F.deleteDoc(d.ref).catch(() => {});
+        if (run !== hostRun) return;
       }
       if (moved) { changed(); await settle(extra, actors); }
     } catch (e) { fail(e); }
@@ -976,6 +1270,7 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
     frames.push({ v: ver, p: JSON.stringify(game.publicView(hostState) ?? null), t: over ? [] : game.toAct(hostState) });
     let bytes = frames.reduce((n, f) => n + f.p.length, 0);
     while (frames.length > 1 && (bytes > FRAME_BYTES || frames.length > 150)) bytes -= frames.shift().p.length;   // drop the oldest frames, never the table (rules allow 200)
+    keepCopy();
   }
 
   /**
@@ -1015,9 +1310,10 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
     seenV[uid] = ver;
     lastHand[uid] = json;
     hv[uid] = ver;
+    const run = hostRun;
     try {
-      await F.setDoc(P.hand(uid), { json, v: ver, pub: JSON.stringify(game.publicView(hostState) ?? null), toAct: over ? [] : game.toAct(hostState), expireAt: expireAt() });
-    } catch (e) { delete lastHand[uid]; fail(e); }
+      await saving(F.setDoc(P.hand(uid), { json, v: ver, pub: JSON.stringify(game.publicView(hostState) ?? null), toAct: over ? [] : game.toAct(hostState), expireAt: expireAt() }));
+    } catch (e) { if (run === hostRun) { delete lastHand[uid]; saveFailed(e); } }
   }
   let hv = {};             // host: uid -> version of the hand doc last written
 
@@ -1025,6 +1321,10 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
   async function flush(extra = {}) {
     if (!actingHost || !hostState || !room) return;
     clearTimeout(holdTimer); holdTimer = null;
+    if (Object.keys(extra).length) kept = Object.assign({}, kept, extra);
+    takeBackLent();
+    const sending = kept;
+    room = Object.assign({}, room, sending);
     if (ver <= (room.v || 0)) ver = (room.v || 0) + 1;
     const v = ver;
     const over = !!game.isOver(hostState);
@@ -1040,16 +1340,65 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
       hv[s.uid] = v;
       b.set(P.hand(s.uid), { json, v, expireAt: expireAt() });
     });
-    b.set(P.hostDoc(), { s: JSON.stringify(hostState), v, expireAt: expireAt() });
+    const k = Math.random().toString(36).slice(2) + Date.now().toString(36);
+    b.set(P.hostDoc(), { s: JSON.stringify(hostState), v, k, acts, expireAt: expireAt() });
     const sent = frames.filter((f) => f.v < v);
-    const upd = Object.assign({}, extra, {
+    const upd = Object.assign({}, sending, {
       pubJson: JSON.stringify(game.publicView(hostState) ?? null), toAct, v, hv: Object.assign({}, hv), frames: sent,
       status: over ? "finished" : "playing", updatedAt: F.serverTimestamp(), expireAt: expireAt(),
     });
     b.update(P.room(code), upd);
     room = Object.assign({}, room, upd);
+    sentKeys = sentKeys.concat(k); keepCopy();         // before it goes out: it may land and the answer never come
+    const unsent = frames, run = hostRun;
     frames = []; flushedToAct = toAct.slice(); lastFlushAt = Date.now();
-    try { await b.commit(); } catch (e) { lastHand = {}; fail(e); }
+    try { await saving(b.commit()); if (run !== hostRun) return true; sentKeys = sentKeys.slice(Math.max(0, sentKeys.indexOf(k))); if (over) dropCopy(code); if (kept === sending) dropKept(); saveFails = 0; saveSaid = false; if (syncErr) { syncErr = null; changed(); } return true; }
+    catch (e) { if (run === hostRun) { sentKeys = sentKeys.filter((x) => x !== k); lastHand = {}; frames = unsent.concat(frames); saveFailed(e); } return false; }
+  }
+  /**
+   * A host write was refused: snap.problem stands until a save gets through, and "error" says it ONCE per outage
+   * (2026-12-30: most games only show "error", so a host whose saves failed saw nothing). A first "permission denied"
+   * waits for the retry: a phone that slept may simply not know yet that someone else hosts now.
+   */
+  let saveFails = 0, saveSaid = false;
+  function saveFailed(e) {
+    saveFails++;
+    problem(e);
+    retryFlush();
+    if (saveSaid || (denied(e) && saveFails < 2)) return;
+    saveSaid = true;
+    ev.emit("error", syncErr);
+  }
+  /**
+   * 2026-12-30: a host write can also get NO answer: with the daily limit used up, or a dead connection, the library
+   * keeps the write and sends it again by itself (test/quota-pending.mjs), so nothing ever fails here. After
+   * NO_ANSWER_MS that is said like a refused save, once per outage, until a write gets through. We don't know the
+   * reason, so none is given, and we never send the write again ourselves.
+   */
+  let unanswered = new Set(), noAnswer = false;   // host writes on their way; noAnswer: the message is up because of them
+  async function saving(p) {
+    const mine = unanswered, w = { at: Date.now(), p };   // stopHost() starts a new set: old writes then change nothing
+    mine.add(w);
+    try { await p; }
+    catch (e) { mine.delete(w); if (mine === unanswered && noAnswer) { noAnswer = false; if (!saveFails) syncErr = null; } throw e; }
+    mine.delete(w);
+    if (mine !== unanswered) return;
+    freshChance();                                     // the queue moves: the next ones get their own time
+    if (noAnswer) { noAnswer = false; if (!saveFails) { saveSaid = false; syncErr = null; changed(); } }
+  }
+  function freshChance() { for (const w of unanswered) w.at = Date.now(); }
+  function checkAnswers() {
+    if (!unanswered.size || noAnswer) return;
+    if (closing || leaveP || (globalThis.document && document.visibilityState === "hidden")) { freshChance(); return; }
+    if (Date.now() - Math.min(...[...unanswered].map((w) => w.at)) < NO_ANSWER_MS) return;
+    noAnswer = true;
+    if (!syncErr) problem({ code: "unavailable" });
+    if (!saveSaid) { saveSaid = true; ev.emit("error", syncErr); }
+  }
+  /** A host write failed: try the whole table again in 5 s until it gets through (the banner stays up). */
+  function retryFlush() {
+    clearTimeout(retryTimer);
+    retryTimer = setTimeout(() => { retryTimer = null; if (actingHost && hostState && room && syncErr) flush(); }, 5000);
   }
 
   /**
@@ -1074,22 +1423,23 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
     }
     if (!late.length) return;
     const seats = clone(room.seats);
-    for (const i of late) { seats[i] = { kind: "computer", name: seats[i].name + " (computer)", uid: seats[i].uid, was: seats[i].name }; delete waitSince[i]; }
+    for (const i of late) { seats[i] = { kind: "computer", name: seats[i].name + " (computer)", uid: seats[i].uid, was: seats[i].name }; lent[i] = seats[i].uid; delete waitSince[i]; }
     idleBusy = true;
     saveSeats(seats, room.uids).catch((e) => fail(e)).finally(() => { idleBusy = false; scheduleBots(); });
   }
 
   function scheduleBots() {
     if (actingHost) idleCheck();
-    if (!actingHost || botTimer || !hostState || !room || room.status !== "playing" || game.isOver(hostState)) return;
-    const bots = game.toAct(hostState).filter((s) => room.seats[s] && room.seats[s].kind === "computer");
+    if (!actingHost || leavingCode || botTimer || !hostState || !room || room.status !== "playing" || game.isOver(hostState)) return;
+    const kind = (s) => room && room.seats[s] && room.seats[s].kind;
+    const bots = game.toAct(hostState).filter((s) => kind(s) === "computer" && !skipped(game, hostState, s, kind));
     if (!bots.length) return;
     botTimer = setTimeout(async () => {
       botTimer = null;
       if (!actingHost || !hostState) return;
       try {
         for (const s of bots) {
-          if (game.isOver(hostState) || !game.toAct(hostState).includes(s)) continue;
+          if (game.isOver(hostState) || !game.toAct(hostState).includes(s) || skipped(game, hostState, s, kind)) continue;
           hostState = step(game, hostState, s, game.bot(botCtx(game, hostState, s), s, rng), rng);
           stepped();
         }
@@ -1130,13 +1480,13 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
         seats[i] = { kind, name: name || (seats[i].name ? seats[i].name + " (computer)" : "Computer " + (i + 1)), uid: owner };
         if (owner) seats[i].was = was;
       }
-      await F.updateDoc(P.room(code), { seats, seatUids: seats.map((s) => s.uid), uids, updatedAt: F.serverTimestamp(), expireAt: expireAt() });
+      await writeSeats({ seats, seatUids: seats.map((s) => s.uid), uids });
       return { ok: true };
     } catch (e) { return fail(e); }
   }
 
   async function setOptions(options) {
-    try { needHost(); await F.updateDoc(P.room(code), { options: clone(options), updatedAt: F.serverTimestamp(), expireAt: expireAt() }); return { ok: true }; }
+    try { needHost(); await saving(F.updateDoc(P.room(code), { options: clone(options), updatedAt: F.serverTimestamp(), expireAt: expireAt() })); return { ok: true }; }
     catch (e) { return fail(e); }
   }
 
@@ -1147,12 +1497,23 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
       const opts = options ? clone(options) : (room.options || {});
       const seats = room.seats.map((s, i) => (s.kind === "empty" ? { kind: "computer", name: "Computer " + (i + 1), uid: "" } : s));
       if (game.minSeats && seats.length < game.minSeats) throw new Error("Needs at least " + game.minSeats + " seats.");
+      const before = room;
       hostState = game.setup(seats.length, opts, rng, seats.map((s) => ({ kind: s.kind, name: s.name })));
       room = Object.assign({}, room, { seats, seatUids: seats.map((s) => s.uid), options: opts, status: "playing" });
-      frames = []; hostView = null;
-      await flush({ seats, seatUids: room.seatUids, options: opts });
+      frames = []; hostView = null; sentKeys = []; acts = {};
+      const run = hostRun, saved = await flush({ seats, seatUids: room.seatUids, options: opts });
+      if (run !== hostRun) return { ok: false, stale: true, message: STALE_MSG };   // left meanwhile
+      if (saved === false) {
+        // the game never reached the server: back to the lobby, and say why
+        const why = syncErr;
+        clearTimeout(retryTimer); retryTimer = null; syncErr = null; saveFails = 0; saveSaid = false;
+        dropCopy(code); dropKept(); room = before; hostState = null; frames = []; hostView = null;
+        changed();
+        return { ok: false, message: "The game didn't start: " + why };
+      }
       changed();
       scheduleBots();
+      boardDrop();
       return { ok: true };
     } catch (e) { return fail(e); }
   }
@@ -1163,7 +1524,14 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
     const seat = mySeat();
     if (seat < 0) return fail(new Error("You don't have a seat."));
     if (!viewToAct().includes(seat)) return replay ? { ok: false, stale: true, message: STALE_MSG } : fail(new Error("Not your turn."));
-    if (actingHost && !hostState) await hostLoad;   // just took over: the table is still loading
+    const still = here();
+    if (actingHost && !hostState) {                 // just took over, or just back: the table is still loading, and may be a newer one
+      const shown = () => { const w = view(); return w.pj + (w.mj != null ? w.mj : JSON.stringify(mine ?? null)); }, was = shown();
+      await hostLoad;
+      if (!still()) return AWAY;
+      // Another table than the one that was tapped on: this very move may already be in it.
+      if (!room || shown() !== was || !viewToAct().includes(seat)) return { ok: false, stale: true, message: STALE_MSG };
+    }
     if (actingHost) {
       if (!hostState) return { ok: false, stale: true, message: STALE_MSG };
       try { hostState = step(game, hostState, seat, action, rng); }
@@ -1184,68 +1552,150 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
     }
     try {
       await F.addDoc(P.actions(), { by: me, seat, a: clone(action), at: F.serverTimestamp(), expireAt: expireAt() });
+      if (!still()) return AWAY;
       pendingActAt = now(); lastActAt = Date.now();
       return { ok: true };
     } catch (e) {
+      if (!still()) return AWAY;
       // Our copy of the table was one update behind (it was no longer this
       // seat's turn, or a reload was still catching up). The rules refused the
       // move, which is right, but we are still in the room: say so gently
       // and don't raise the scary "not in this room" error.
-      if (denied(e) && await stillMember()) return { ok: false, stale: true, message: STALE_MSG };
-      return fail(e);
+      const member = denied(e) && await stillMember();
+      if (!still()) return AWAY;
+      return member ? { ok: false, stale: true, message: STALE_MSG } : fail(e);
     }
   }
 
   // ------------------------------------------------------------ leaving
-  /** Leave the room. The host hands over to another online player, or closes it. */
-  async function leave() {
-    if (!room || !code) { await detach(); return { ok: true }; }
-    try {
-      if (actingHost) {
-        if (frames.length && room.status === "playing") await flush();   // batched moves first
-        const others = room.seats.filter((s) => s.kind === "human" && s.uid && s.uid !== me && isOnline(s.uid));
-        if (!others.length || room.status !== "playing") return await close();
-        const seats = clone(room.seats);
-        const i = mySeat();
-        seats[i] = { kind: "computer", name: seats[i].name + " (computer)", uid: "" };
-        await F.updateDoc(P.room(code), {
-          seats, seatUids: seats.map((s) => s.uid), uids: room.uids.filter((u) => u !== me),
-          hostUid: others[0].uid, updatedAt: F.serverTimestamp(), expireAt: expireAt(),
-        });
-      } else {
-        await F.setDoc(P.join(me), { name: cleanName((room.seats[mySeat()] || {}).name), leave: true, at: F.serverTimestamp(), expireAt: expireAt() });
-      }
-      await F.deleteDoc(P.pres(me)).catch(() => {});
-    } catch (e) { fail(e); }
-    store.del(RESUME_KEY);
+  // 2026-12-31: a goodbye used to be ordinary writes, which the library keeps for as long as nobody answers: Leave then
+  // never finished, and the goodbye could land long after the player had come back. It is now a transaction (never
+  // queued) that this page repeats itself, and drops when the player goes back into that room, also through another
+  // createOnline() (so the goodbyes are kept for the whole page, in `byes`). Leave waits BYE_MS.
+  let leaveP = null, leavingCode = null;   // leavingCode: we are handing this room over and no longer listen to it
+  const byeKey = (c) => [gameId, c, me].join("/");
+  const newBye = () => { const b = { c: code, made: madeAt(), off: false, p: Promise.resolve(), left: null }; byes.set(byeKey(code), b); return b; };
+  const forget = (c) => { const s = store.get(RESUME_KEY); if (!s || s.code === c) store.del(RESUME_KEY); };   // (not a room entered meanwhile)
+  const passing = (e) => /unavailable|resource-exhausted|deadline-exceeded|aborted|cancelled|internal|unknown|network/.test(String((e && e.code) || ""));
+
+  /** Leave the room, within about 3 seconds. The host hands over to another online player, or closes it. */
+  function leave() {
+    if (leaveP) return leaveP;
+    turn++; latest = null;
+    const ask = asked, b = code && !gone && (room || ask) ? newBye() : null;
+    if (endAsk) endAsk();
+    hush = code;                                   // by code, not "while leaving": a new room may already be talking
+    leaveP = goAway(b, ask).finally(() => { leaveP = null; leavingCode = null; hush = null; });
+    if (b) b.left = leaveP;
+    return leaveP;
+  }
+  async function goAway(b, ask) {
+    if (!b) { await detach(); return { ok: true }; }
+    const c = b.c;
+    let err = null;
+    b.p = farewell(b, ask).catch((e) => { err = e; });
+    if (await within(b.p, BYE_MS) && err) fail(err);
+    closing = false;                               // (nobody was here, so it was closing the room)
+    if (code && code !== c) return { ok: true };   // already in another room
+    forget(c);
     await detach();
     return { ok: true };
   }
 
-  /** Host: end the room for everyone and delete its documents now. */
+  async function farewell(b, ask) {
+    const name = cleanName(((room && room.seats[mySeat()]) || ask || {}).name);
+    let hand = null;
+    stopTimers();                                                // now, not after a wait: this page may be in another room by then
+    if (actingHost) {
+      if (frames.length && room.status === "playing") flush();   // batched moves first (it has set \`room\` when it returns)
+      const r = room, saves = [...unanswered].map((w) => w.p);
+      const others = r.seats.filter((s) => s.kind === "human" && s.uid && s.uid !== me && isOnline(s.uid));
+      // Over: someone may still be reading the result, so the room is handed over too (deleting it would wipe their screen).
+      if (!others.length || !["playing", "finished"].includes(r.status)) return tidy(b);
+      const seats = clone(r.seats), i = mySeat();
+      if (i >= 0) seats[i] = r.status === "finished" ? Object.assign({}, seats[i], { uid: "" })
+        : { kind: "computer", name: ownName(seats[i]) + " (computer)", uid: "" };
+      hand = { seats, seatUids: seats.map((s) => s.uid), uids: r.uids.filter((u) => u !== me), hostUid: others[0].uid };
+      leavingCode = b.c;
+      clearTimeout(botTimer); botTimer = null;
+      for (const p of saves) await p.catch(() => {});            // a save still on its way must land before the new host reads
+    }
+    if (ask) await ask.p.catch(() => {});                      // the goodbye must come after the ask, not before it
+    await within(beatP, 1000);                                 // a beat after the goodbye would leave a "present" note
+    for (let i = 0; !b.off; i++) {
+      try { await F.runTransaction(db, (tx) => sayBye(tx, b, hand, name)); dropCopy(b.c); return; }
+      catch (e) { if (b.off) return; if (!passing(e) || i >= BYE_TRIES) throw e; }
+      await pause(BYE_AGAIN_MS);
+    }
+  }
+  /** One try. It holds only if the room and my "present" note are as read here, so not if I'm back in the room by then. */
+  async function sayBye(tx, b, hand, name) {
+    const r = await tx.get(P.room(b.c)), d = r.exists() ? r.data() : null;
+    if (!d || (b.made && tsMillis(d.createdAt) !== b.made)) return;       // the room is gone, or it's a later one on this code
+    const here = d.uids.includes(me) && (await tx.get(P.pres(me, b.c))).exists();
+    if (b.off) throw new Error("back in the room");
+    if (d.hostUid === me && !hand) return;                                // hosting came to me meanwhile: the others take over as usual
+    if (d.hostUid === me) tx.update(P.room(b.c), Object.assign({ updatedAt: F.serverTimestamp(), expireAt: expireAt() }, hand));
+    else tx.set(P.join(me, b.c), { name, leave: true, at: F.serverTimestamp(), expireAt: expireAt() });
+    if (here) tx.delete(P.pres(me, b.c));
+  }
+  /** Going (back) into room c: a goodbye still being tried there stops. true = this page said goodbye to c before. */
+  async function stopBye(c) {
+    const k = byeKey(c), b = byes.get(k);
+    if (!b) return false;
+    if (b.left) await b.left;
+    b.off = true; if (byes.get(k) === b) byes.delete(k);
+    await within(b.p, BYE_MS);
+    return true;
+  }
+  /** My goodbye lies in the room and its host hasn't read it: take it back. false = there was none. */
+  async function takeBackBye(c) {
+    let d;
+    try { d = await F.getDoc(P.join(me, c)); } catch (e) { return false; }
+    if (!d.exists() || !d.data().leave) return false;
+    await within(F.deleteDoc(P.join(me, c)), BYE_MS);
+    await pause(1000);                                           // the host may have been reading it just then
+    return true;
+  }
+
+  /** Host: end the room for everyone and delete its documents now. With no answer in about 3 s: later, by itself. */
   async function close() {
+    const c = code;
+    let b, err = null, done;
     try {
       needHost();
-      const c = code;
-      // Everyone who ever got a hand (hv), not just who is seated now.
-      const uids = [...new Set(room.seats.map((s) => s.uid).filter(Boolean).concat(Object.keys(room.hv || {})))];
-      closing = true;
-      stopHost();
-      stopTimers();
-      await beatP;
-      for (const u of uids) await F.deleteDoc(F.doc(db, "games", gameId, "rooms", c, "hands", u)).catch(() => {});
-      for (const sub of ["actions", "presence", "joins"]) {
-        try { const s = await F.getDocs(F.collection(db, "games", gameId, "rooms", c, sub)); for (const d of s.docs) await F.deleteDoc(d.ref).catch(() => {}); } catch (e) {}
-      }
-      // getDocs can miss our own latest beat (it may answer from our listener's view): delete it by name.
-      await F.deleteDoc(F.doc(db, "games", gameId, "rooms", c, "presence", me)).catch(() => {});
-      await F.deleteDoc(F.doc(db, "games", gameId, "rooms", c, "host", "state")).catch(() => {});
-      await F.deleteDoc(P.room(c));
+      b = newBye();
+      b.p = tidy(b).catch((e) => { err = e; });
+      done = await within(b.p, BYE_MS);
+      if (done && err) throw err;
     } catch (e) { closing = false; return fail(e); }
-    store.del(RESUME_KEY);
-    await detach();
     closing = false;
+    if (code && code !== c) return { ok: true };
+    forget(c);
+    await detach();
     return { ok: true };
+  }
+  async function tidy(b) {
+    const c = b.c, r = room, board = boardPosted;
+    // Everyone who ever got a hand (hv), not just who is seated now.
+    const uids = [...new Set(r.seats.map((s) => s.uid).filter(Boolean).concat(Object.keys(r.hv || {})))];
+    const at = (...p) => F.doc(db, "games", gameId, "rooms", c, ...p);
+    const drop = async (ref) => { if (!b.off) await F.deleteDoc(ref).catch(() => {}); };
+    closing = true;
+    stopHost();
+    stopTimers();
+    await beatP;
+    // take the room off the "Find players" board first (the rules check the room's host)
+    if (r.status === "lobby" || board) { boardPosted = null; await drop(P.open(c)); }
+    for (const u of uids) await drop(at("hands", u));
+    for (const sub of ["actions", "presence", "joins"]) {
+      if (b.off) return;
+      try { const s = await F.getDocs(F.collection(db, "games", gameId, "rooms", c, sub)); for (const d of s.docs) await drop(d.ref); } catch (e) {}
+    }
+    // getDocs can miss our own latest beat (it may answer from our listener's view): delete it by name.
+    await drop(at("presence", me));
+    await drop(at("host", "state"));
+    if (!b.off) { await F.deleteDoc(P.room(c)); dropCopy(c); }
   }
 
   function stopTimers() {
@@ -1255,21 +1705,28 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
     if (globalThis.document) document.removeEventListener("visibilitychange", onVisible);
   }
   async function detach() {
+    if (endAsk) endAsk();
+    asked = null;
     for (const u of subs) { try { u(); } catch (e) {} }
     subs = []; memberSubs = false;
     stopPresence(); stopReplay();
     stopHost(); stopTimers(); watchTaps(false);
-    room = null; mine = null; code = null; presence = {}; joinPending = false; askingHost = false; myHandV = -1;
+    visit++; room = null; mine = null; code = null; presence = {}; joinPending = false; askingHost = false; myHandV = -1;
     progress = null; shownV = -1; roomSeen = false; pendingActAt = 0; lastHandAt = 0; busySince = 0;
+    syncErr = null; clearTimeout(retryTimer); retryTimer = null; clearTimeout(holdT); holdT = null;
+    noTakeover = false; gone = false;
+    boardSig = ""; boardAt = 0;
   }
 
   return {
     mode: "online",
     on: ev.on,
-    ready, createRoom, joinRoom, resume, setSeat, setOptions, start, act, leave, close, sweep, reclaim,
+    ready, createRoom, joinRoom, resume, setSeat, setOptions, start, act, leave, close, sweep, reclaim, watchOpen,
     /** Host: answer a seat request (see the "seatRequest" event / snap.seatRequests). */
     allowSeat: (uid) => answerSeat(uid, true),
     denySeat: (uid) => answerSeat(uid, false),
+    /** true = no computer takes an away player's seat in this room (a rated game); off again in the next room. */
+    noTakeover(on = true) { noTakeover = !!on; },
     view: snapshot,
     get uid() { return me; },
     get code() { return code; },
@@ -1278,8 +1735,222 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
   };
 }
 
+// ======================================================================
+// "FIND PLAYERS" — a drop-in button + list for a game's online screen (2026-12-16)
+// ======================================================================
+/**
+ * Adds a "Find players" button to the game's own online screen and keeps it there
+ * across re-renders. Tapping it lists this game's waiting rooms, live; one tap on a
+ * room types its code into the game's code box and presses the game's own Join, so
+ * the game's normal join / lobby / start / reconnect all stay the same. With no
+ * rooms waiting it offers "Make a room and wait" (presses the game's own Create).
+ *
+ *   findPlayers({ online: () => getOnline(), code: "#oCode", join: "#oJoin", create: "#oCreate" })
+ *
+ * online: the createOnline() object, or a function returning it (or a promise of it).
+ * code / join / create: selectors (or functions returning the element) of the game's
+ *   code box, Join button and Create button. after: where the button goes (default:
+ *   right after the Create button). onJoin(code) / onCreate(): use instead of pressing
+ *   the game's buttons. label: button text. Returns a stop function.
+ * Also turns the code box into a number keypad (codes are 2-digit numbers now).
+ */
+export function findPlayers({ online, code, join, create, after, onJoin, onCreate, label = "Find players", root } = {}) {
+  const doc = globalThis.document;
+  if (!doc) return () => {};
+  const pick = (s) => (typeof s === "function" ? s() : s && typeof s === "object" ? s : s ? doc.querySelector(s) : null);
+  const getRoom = async () => (typeof online === "function" ? await online() : online);
+  const MARK = "data-online-find";
+
+  function ensure() {
+    const box = pick(code);
+    if (box && box.getAttribute("inputmode") !== "numeric") {
+      box.setAttribute("inputmode", "numeric");
+      box.setAttribute("autocomplete", "off");
+    }
+    const anchor = pick(after) || pick(create);
+    if (!anchor || !anchor.parentNode) return;
+    const nx = anchor.nextElementSibling;
+    if (nx && nx.hasAttribute(MARK)) return;
+    const b = doc.createElement("button");
+    b.type = "button";
+    b.setAttribute(MARK, "");
+    const like = pick(join) || anchor;
+    b.className = like.className;
+    b.classList.remove("primary");
+    b.textContent = label;
+    b.onclick = (e) => { e.preventDefault(); openSheet(); };
+    anchor.insertAdjacentElement("afterend", b);
+  }
+
+  let sheet = null, stopWatch = null;
+  const closeSheet = () => {
+    if (stopWatch) { stopWatch(); stopWatch = null; }
+    if (sheet) { sheet.remove(); sheet = null; }
+    doc.removeEventListener("keydown", onKey, true);
+  };
+  const onKey = (e) => { if (e.key === "Escape") closeSheet(); };
+  const ago = (ms) => {
+    const m = Math.floor(Math.max(0, Date.now() - ms) / 60000);
+    return m < 1 ? "just now" : m < 60 ? m + " min ago" : Math.floor(m / 60) + " h ago";
+  };
+  const css = {
+    back: "position:fixed;inset:0;z-index:2147483646;background:rgba(0,0,0,.45);display:flex;align-items:flex-end;justify-content:center;padding:16px 16px calc(16px + env(safe-area-inset-bottom,0px));box-sizing:border-box;font:15px/1.4 system-ui,-apple-system,Segoe UI,Roboto,sans-serif",
+    card: "background:#1a1e2b;color:#e8eaf0;border:1px solid #2a3042;border-radius:14px;padding:12px 14px;box-shadow:0 8px 24px rgba(0,0,0,.45);width:min(400px,100%);max-height:min(70vh,520px);display:flex;flex-direction:column;gap:10px;box-sizing:border-box",
+    btn: (filled) => "font:inherit;font-weight:600;border-radius:10px;padding:10px 14px;cursor:pointer;" +
+      (filled ? "background:#6ea8fe;color:#0f1117;border:0" : "background:transparent;color:#e8eaf0;border:1px solid #6ea8fe"),
+  };
+  function button(text, filled, fn) {
+    const b = doc.createElement("button");
+    b.type = "button"; b.textContent = text; b.style.cssText = css.btn(filled); b.onclick = fn;
+    return b;
+  }
+  function joinCode(c) {
+    closeSheet();
+    if (onJoin) { onJoin(c); return; }
+    const box = pick(code), jb = pick(join);
+    if (box) {
+      box.value = c;
+      box.dispatchEvent(new Event("input", { bubbles: true }));
+      box.dispatchEvent(new Event("change", { bubbles: true }));
+    }
+    if (jb) jb.click();
+  }
+  function makeRoom() {
+    closeSheet();
+    if (onCreate) { onCreate(); return; }
+    const cb = pick(create);
+    if (cb) cb.click();
+  }
+
+  function openSheet() {
+    closeSheet();
+    sheet = doc.createElement("div");
+    sheet.id = "online-find";
+    sheet.style.cssText = css.back;
+    sheet.onclick = (e) => { if (e.target === sheet) closeSheet(); };
+    const card = doc.createElement("div");
+    card.setAttribute("role", "dialog");
+    card.setAttribute("aria-label", label);
+    card.style.cssText = css.card;
+    const head = doc.createElement("div");
+    head.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:8px";
+    const h = doc.createElement("strong");
+    h.textContent = label;
+    h.style.cssText = "font-size:17px";
+    const x = doc.createElement("button");
+    x.type = "button"; x.textContent = "✕"; x.setAttribute("aria-label", "Close");
+    x.style.cssText = "font:inherit;font-size:18px;background:transparent;color:#e8eaf0;border:0;padding:4px 8px;cursor:pointer";
+    x.onclick = closeSheet;
+    head.append(h, x);
+    const list = doc.createElement("div");
+    list.style.cssText = "display:flex;flex-direction:column;gap:8px;overflow-y:auto;min-height:0";
+    const msg = doc.createElement("div");
+    msg.textContent = "Looking…";
+    msg.style.cssText = "color:#9aa3b5";
+    list.append(msg);
+    card.append(head, list);
+    sheet.append(card);
+    doc.body.appendChild(sheet);
+    doc.addEventListener("keydown", onKey, true);
+
+    const show = ({ rooms, error }) => {
+      if (!sheet) return;
+      list.textContent = "";
+      if (error) {
+        const m = doc.createElement("div"); m.textContent = error; m.style.cssText = "color:#f2a3a3";
+        list.append(m);
+        return;
+      }
+      if (!rooms.length) {
+        const m = doc.createElement("div"); m.textContent = "No one is waiting right now.";
+        const mk = button("Make a room and wait", true, makeRoom);
+        list.append(m, mk);
+        return;
+      }
+      for (const r of rooms) {
+        const row = doc.createElement("button");
+        row.type = "button";
+        row.setAttribute("data-room", r.code);
+        row.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:10px;text-align:left;font:inherit;color:#e8eaf0;background:#232838;border:1px solid #2a3042;border-radius:10px;padding:10px 12px;cursor:pointer";
+        const who = doc.createElement("span");
+        who.style.cssText = "min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap";
+        const nm = doc.createElement("strong"); nm.textContent = r.name;
+        const sub = doc.createElement("span");
+        sub.textContent = " · " + (r.seats - r.free) + "/" + r.seats + " seats · " + ago(r.createdAt || r.at);
+        sub.style.cssText = "color:#9aa3b5";
+        who.append(nm, sub);
+        const go = doc.createElement("span");
+        go.textContent = "Join";
+        go.style.cssText = "flex:none;font-weight:600;color:#0f1117;background:#6ea8fe;border-radius:8px;padding:6px 12px";
+        row.append(who, go);
+        row.onclick = () => joinCode(r.code);
+        list.append(row);
+      }
+    };
+    Promise.resolve(getRoom()).then((o) => {
+      if (!sheet) return;
+      if (!o || !o.watchOpen) { show({ rooms: [], error: "Online play couldn't load. Check your internet and try again." }); return; }
+      stopWatch = o.watchOpen(show);
+    }).catch((e) => show({ rooms: [], error: humanError(e) }));
+  }
+
+  ensure();
+  let queued = false;
+  const mo = new MutationObserver(() => {
+    if (queued) return;
+    queued = true;
+    (globalThis.requestAnimationFrame || setTimeout)(() => { queued = false; ensure(); });
+  });
+  mo.observe(pick(root) || doc.body, { childList: true, subtree: true });
+  return () => { mo.disconnect(); closeSheet(); };
+}
+
+// ======================================================================
+// "INVITE" — a link that opens the game in this very room (2026-12-30)
+// ======================================================================
+/** The link for a room: <this game's page>?join=42&t=<createdAt, base 36>. "" until the server has dated the room. */
+export function inviteUrl(snap, page = globalThis.location && location.href) {
+  if (!snap || !snap.code || !snap.createdAt) return "";
+  const u = new URL(page);
+  u.hash = ""; u.search = "?join=" + snap.code + "&t=" + snap.createdAt.toString(36);
+  return u.href;
+}
+/** Was this page opened from an invite? { code, made } or null. Takes the two words out of the address, so a reload doesn't ask again. */
+export function readInvite() {
+  const u = new URL(location.href), code = (u.searchParams.get("join") || "").toUpperCase();
+  if (!u.searchParams.has("join")) return null;
+  const made = parseInt(u.searchParams.get("t") || "", 36) || 0;
+  u.searchParams.delete("join"); u.searchParams.delete("t");
+  history.replaceState(history.state, "", u.pathname + u.search + u.hash);
+  return /^([1-9][0-9]|[A-Z0-9]{4,8})$/.test(code) && made ? { code, made } : null;
+}
+/** Tap handler for an Invite button: the phone's share sheet, else copy (the button says "Copied" for a moment). */
+export async function shareInvite(snap, title, btn) {
+  const url = inviteUrl(snap);
+  if (!url) return;
+  if (navigator.share) {
+    try { await navigator.share({ title, url }); return; }
+    catch (e) { if (e && e.name === "AbortError") return; }   // closed the share sheet
+  }
+  const was = btn ? btn.textContent : "";
+  let ok = true;
+  try { await navigator.clipboard.writeText(url); } catch (e) { ok = false; }
+  if (!ok) { globalThis.prompt && prompt("Invite link", url); return; }
+  if (btn) { btn.textContent = "Copied"; setTimeout(() => { btn.textContent = was; }, 1800); }
+}
+
 function tsMillis(t) { return t && t.toMillis ? t.toMillis() : 0; }
-function newCode() {
+/** A 2-digit room code, 10-99, not one already tried this time (null when all are tried). */
+function newCode(tried = new Set()) {
+  if (tried.size >= 90) return null;
+  const r = new Uint32Array(1);
+  let c;
+  do { globalThis.crypto.getRandomValues(r); c = String(10 + (r[0] % 90)); } while (tried.has(c));
+  tried.add(c);
+  return c;
+}
+/** The old 5-character code: only used if 25 two-digit codes in a row are taken. */
+function longCode() {
   const bytes = globalThis.crypto.getRandomValues(new Uint8Array(CODE_LEN));
   let s = "";
   for (const b of bytes) s += CODE_ALPHABET[b % CODE_ALPHABET.length];

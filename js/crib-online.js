@@ -54,6 +54,9 @@
       return [];
     },
 
+    // a computer that took over a seat leaves the counting to the person at the table
+    skipBot: (st) => st.phase === "show" && !st.show.pending,
+
     apply(st, seat, action, rng) {
       if (!action || typeof action !== "object") throw new Error("No move.");
       if (!game.toAct(st).includes(seat)) throw new Error("Not your turn.");

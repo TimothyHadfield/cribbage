@@ -17,7 +17,7 @@ Two-player cribbage to 121 against a computer opponent that actually plays well:
 - **Every count explained**: each hand and crib is broken down line by line (fifteens, pairs, runs, flushes, nobs).
 - **Score bars to 121** with the skunk line marked, plus a running log of every point scored.
 - **Built-in rules guide** on the menu for anyone learning the game.
-- **Online play**: play a friend on their own phone with a 5-letter room code (shared `_online` kit, on since 2026-10-27).
+- **Online play**: play a friend on their own phone with a 2-digit room code (shared `_online` kit, on since 2026-10-27).
 
 <p align="center">
   <img src="docs/screenshots/desktop-show.png" alt="Laptop view: counting a hand, with each fifteen listed" width="68%">
