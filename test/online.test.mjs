@@ -49,6 +49,16 @@ test('turns: discard is simultaneous, cut and pegging are one seat, a computer n
   assert.deepStrictEqual(game.toAct(s), [0], 'the person steps the count, not the computer');
 });
 
+test('a computer that took over a seat leaves the counting to the person, and only the counting', () => {
+  const rng = mulberry(12);
+  let s = game.setup(2, {}, rng, [{ kind: 'human' }, { kind: 'human' }]);   // a replaced seat keeps its "human" in the state
+  for (let hands = 0; !game.isOver(s) && hands < 400; hands++) {
+    assert.strictEqual(game.skipBot(s, 1), s.phase === 'show' && !s.show.pending, s.phase);
+    const seat = game.toAct(s)[0];
+    s = game.apply(s, seat, game.bot({ pub: game.publicView(s), mine: game.privateView(s, seat), state: s }, seat, rng), rng);
+  }
+});
+
 test('the show: two "Continue" taps for the same step move it on once', () => {
   const rng = mulberry(31);
   let s = game.setup(2, {}, rng, [{ kind: 'human' }, { kind: 'human' }]);
